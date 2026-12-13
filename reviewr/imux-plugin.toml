@@ -1,0 +1,22 @@
+# reviewr: comment on an agent's changes, send the comments to it.
+id = "reviewr"
+name = "Reviewr"
+version = "0.1.0"
+description = "Comment on an agent's changes in i-mux's editor, then send the comments to it."
+requires = ["python3"]
+requires_windows = ["py"]
+
+[[command]]
+id = "review"
+title = "Review changes"
+key = "R"
+in = "background"
+run = ["python3", "${IMUX_PLUGIN_DIR}/reviewr.py", "review"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/reviewr.py", "review"]
+
+[[command]]
+id = "send"
+title = "Send review"
+in = "background"
+run = ["python3", "${IMUX_PLUGIN_DIR}/reviewr.py", "send"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/reviewr.py", "send"]

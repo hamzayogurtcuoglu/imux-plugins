@@ -1,0 +1,38 @@
+# i-mux plugins
+
+Plugins for [i-mux](https://github.com/hamzayogurtcuoglu/i-mux), one folder each. i-mux's Plugins
+view (📦 on the left panel's rail) lists each of them under **DISCOVER**; or install one from a
+terminal:
+
+| Plugin | What it does | Install |
+|---|---|---|
+| [Notify](notify) | A push notification on your phone ([ntfy](https://ntfy.sh)) when an agent needs you, finishes its turn or hits its usage limit. | `imux plugin install hamzayogurtcuoglu/imux-plugins/notify` |
+| [Reviewr](reviewr) | Review an agent's changes like a pull request in i-mux's editor, then send your comments back to it. | `imux plugin install hamzayogurtcuoglu/imux-plugins/reviewr` |
+
+They need i-mux 0.104.0 or newer (DISCOVER lists a collection's plugins one by one from the next
+release; until then install them with the commands above) and Python 3 (`python3`, or `py` on
+Windows). They run on macOS, Linux (WSL included) and Windows.
+
+A plugin runs as you, with your files and your access: read what it runs before you install it
+(i-mux shows it, and each folder's README says what it sends where).
+
+## A collection
+
+This repository is an i-mux plugin collection: it has the topics `imux-plugin` and
+`imux-plugin-collection`, and each folder at its top with an `imux-plugin.toml` is a plugin. How
+to write one: [docs/PLUGINS.md](https://github.com/hamzayogurtcuoglu/i-mux/blob/main/docs/PLUGINS.md).
+
+## Tests
+
+Each folder has its own, with Python's standard library:
+
+```sh
+cd notify && python3 -m unittest -v
+cd reviewr && python3 -m unittest -v
+```
+
+CI runs them on Linux, macOS and Windows.
+
+## License
+
+MIT
