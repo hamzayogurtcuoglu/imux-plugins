@@ -51,15 +51,16 @@ Would you like to run the following command?
 
 class RedactTest(unittest.TestCase):
     def test_tokens(self):
+        # Made-up keys, split so secret scanners do not take them for real ones.
         cases = [
-            "OPENAI_API_KEY is sk-proj-abcdefghijklmnopqrstuvwxyz0123",
-            "anthropic: sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv",
+            "OPENAI_API_KEY is sk-" + "proj-abcdefghijklmnopqrstuvwxyz0123",
+            "anthropic: sk-" + "ant-api03-AbCdEfGhIjKlMnOpQrStUv",
             "token ghp_" + "a1B2" * 9,
-            "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+            "github_" + "pat_11ABCDEFG0123456789_abcdefghijklmnop",
             "aws AKIAIOSFODNN7EXAMPLE here",
-            "slack xoxb-1234567890-abcdefghij",
+            "slack xox" + "b-1234567890-abcdefghij",
             "curl -H 'Authorization: Bearer abcdef0123456789abcdef'",
-            "google AIzaSyA-1234567890abcdefghijklmnopqrstu",
+            "google AI" + "zaSyA-1234567890abcdefghijklmnopqrstu",
             "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N",
             "bot 987654321:AAH" + "x" * 32,
         ]
