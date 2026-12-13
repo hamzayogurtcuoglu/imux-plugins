@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        plugin: [notify, reviewr]
+        plugin: [notify, reviewr, telegram, browse]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

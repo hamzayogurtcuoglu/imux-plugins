@@ -8,10 +8,11 @@ terminal:
 |---|---|---|
 | [Notify](notify) | A push notification on your phone ([ntfy](https://ntfy.sh)) when an agent needs you, finishes its turn or hits its usage limit. | `imux plugin install hamzayogurtcuoglu/imux-plugins/notify` |
 | [Reviewr](reviewr) | Review an agent's changes like a pull request in i-mux's editor, then send your comments back to it. | `imux plugin install hamzayogurtcuoglu/imux-plugins/reviewr` |
+| [Browse](browse) | A real browser (Chrome, headless) in a pane: pages as text you can select, images in color, tabs, find, the console; point at an element and send it, the page's errors or a screenshot to an agent. | `imux plugin install hamzayogurtcuoglu/imux-plugins/browse` |
+| [Telegram](telegram) | Your agents in a Telegram group with a topic each: their replies, questions and limits there, your answers and files typed back. | `imux plugin install hamzayogurtcuoglu/imux-plugins/telegram` |
 
-They need i-mux 0.104.0 or newer (DISCOVER lists a collection's plugins one by one from the next
-release; until then install them with the commands above) and Python 3 (`python3`, or `py` on
-Windows). They run on macOS, Linux (WSL included) and Windows.
+They need i-mux 0.104.0 or newer (Browse and Telegram: 0.105.0) and Python 3 (`python3`, or
+`py` on Windows); Browse also needs Chrome, Chromium or Edge. They run on macOS, Linux (WSL included) and Windows.
 
 A plugin runs as you, with your files and your access: read what it runs before you install it
 (i-mux shows it, and each folder's README says what it sends where).
@@ -29,6 +30,8 @@ Each folder has its own, with Python's standard library:
 ```sh
 cd notify && python3 -m unittest -v
 cd reviewr && python3 -m unittest -v
+cd telegram && python3 -m unittest -v
+cd browse && python3 -m unittest -v
 ```
 
 CI runs them on Linux, macOS and Windows.
