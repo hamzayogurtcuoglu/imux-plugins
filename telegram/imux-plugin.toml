@@ -1,0 +1,56 @@
+# imux-telegram: your agents in a Telegram group, one topic each, both ways.
+id = "telegram"
+name = "Telegram"
+version = "0.1.0"
+description = "Your agents in a Telegram group with a topic each: their replies and questions there, your answers typed back."
+min_imux = "0.105.0"
+requires = ["python3"]
+requires_windows = ["py"]
+
+[[command]]
+id = "setup"
+title = "Set up the Telegram bridge"
+in = "popup"
+run = ["python3", "${IMUX_PLUGIN_DIR}/telegram.py", "setup"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/telegram.py", "setup"]
+
+[[command]]
+id = "start"
+title = "Start the Telegram bridge"
+in = "background"
+run = ["python3", "${IMUX_PLUGIN_DIR}/telegram.py", "start"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/telegram.py", "start"]
+
+[[command]]
+id = "stop"
+title = "Stop the Telegram bridge"
+in = "background"
+run = ["python3", "${IMUX_PLUGIN_DIR}/telegram.py", "stop"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/telegram.py", "stop"]
+
+[[command]]
+id = "status"
+title = "Telegram bridge status"
+in = "popup"
+run = ["python3", "${IMUX_PLUGIN_DIR}/telegram.py", "status"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/telegram.py", "status"]
+
+[[on]]
+event = "agent.done"
+run = ["python3", "${IMUX_PLUGIN_DIR}/telegram.py", "event"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/telegram.py", "event"]
+
+[[on]]
+event = "agent.needs_you"
+run = ["python3", "${IMUX_PLUGIN_DIR}/telegram.py", "event"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/telegram.py", "event"]
+
+[[on]]
+event = "limit.hit"
+run = ["python3", "${IMUX_PLUGIN_DIR}/telegram.py", "event"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/telegram.py", "event"]
+
+[[on]]
+event = "project.open"
+run = ["python3", "${IMUX_PLUGIN_DIR}/telegram.py", "event"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/telegram.py", "event"]
