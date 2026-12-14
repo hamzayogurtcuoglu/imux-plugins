@@ -490,6 +490,7 @@ def serve(app: Any, folder: str) -> Optional[Any]:
     from .control import Server
     try:
         return Server(folder, app.agent_do, {"pane": os.environ.get("TMUX_PANE", ""), "agent_pane": app.agent_pane,
-                                              "project": app.project})
+                                              "project": app.project,
+                                              "profile": os.path.basename(getattr(app, "profile", "profile"))})
     except OSError:
         return None

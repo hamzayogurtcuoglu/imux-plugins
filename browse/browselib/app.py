@@ -11,7 +11,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import agent, chrome, driver, pagejs, pictures, places, png, render, term
+from . import agent, chrome, control, driver, pagejs, pictures, places, png, render, term
 from .cdp import CDPError, Connection
 from .editor import LineEdit
 from .render import BOLD, DIM, ITALIC, REVERSE, UNDERLINE, Grid, cut, text_width
@@ -158,6 +158,7 @@ class App(driver.Driver, pictures.Pictures):
         self.agent_box: Optional[Tuple[Any, float]] = None
         self.agent_seen = 0.0
         self.control = None
+        self.profile = os.path.join(data, "profile")
         self.robot_said = ""
         self.pic_init()
 
@@ -201,10 +202,14 @@ class App(driver.Driver, pictures.Pictures):
         try:
             self.paint_now(starting=True)
             w, h = self.viewport()
-            self.browser = chrome.Browser(exe, os.path.join(self.data, "profile"), w, h)
+            taken = {str(d.get("profile") or "profile") for d in control.browsers(os.path.join(self.data, "ctl"))}
+            self.profile = chrome.pick_profile(self.data, taken)
+            self.browser = chrome.Browser(exe, self.profile, w, h)
             self.conn = Connection(self.browser.transport, lambda m, p, s: self.post("cdp", m, p, s))
             self.setup_browser()
             self.control = driver.serve(self, os.path.join(self.data, "ctl"))
+            if os.path.basename(self.profile) != "profile":
+                self.say("Another browser window is open: this one has a profile of its own (its sign-ins are not here)", self.ACCENT_COLOR)
             self.later(0.25, self.tick_size)
             self.later(0.7, self.tick_watch)
             self.later(0.1, self.tick_spin)

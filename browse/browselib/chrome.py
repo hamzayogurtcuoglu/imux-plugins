@@ -53,6 +53,44 @@ def find(configured: str = "") -> str:
         "  \"chrome\": \"/path/to/chrome\" in %s" % "<plugin data>/config.json")
 
 
+PROFILES = 8  # browser windows open at once, each with a profile of its own
+
+
+def profile_locked(path: str) -> bool:
+    """Whether a running Chrome holds the profile at path: its SingletonLock
+    is a link to "host-pid" (macOS, Linux). Windows' lock is a file Chrome
+    keeps open; there the running browsers' own files say it."""
+    try:
+        target = os.readlink(os.path.join(path, "SingletonLock"))
+    except (OSError, AttributeError, NotImplementedError):
+        return False
+    host, _, pid = target.rpartition("-")
+    if not pid.isdigit():
+        return False
+    import socket
+    if host and host != socket.gethostname():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # it is there, someone else's
+    return True
+
+
+def pick_profile(data: str, taken) -> str:
+    """The profile folder for a new browser window: "profile", shared by
+    every window one at a time, else profile-2 … when another window holds
+    it (Chrome refuses two browsers on one profile)."""
+    for i in range(1, PROFILES + 1):
+        name = "profile" if i == 1 else "profile-%d" % i
+        path = os.path.join(data, name)
+        if name not in taken and not profile_locked(path):
+            return path
+    raise NoBrowser("%d browser windows are open already: close one first." % PROFILES)
+
+
 def flags(profile: str, width: int, height: int) -> List[str]:
     f = ["--headless=new", "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check",
          "--hide-scrollbars", "--mute-audio", "--disable-background-networking", "--disable-sync",

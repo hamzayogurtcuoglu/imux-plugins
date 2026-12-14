@@ -146,6 +146,36 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(p.sixel_ok)
 
 
+class ProfileTest(unittest.TestCase):
+    """A second browser window gets a profile of its own: Chrome refuses two
+    browsers on one profile, and the second used to stop at once."""
+
+    def test_pick(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(chrome.pick_profile(d, set()), os.path.join(d, "profile"))
+            self.assertEqual(chrome.pick_profile(d, {"profile"}), os.path.join(d, "profile-2"))
+            self.assertEqual(chrome.pick_profile(d, {"profile", "profile-2"}), os.path.join(d, "profile-3"))
+            with self.assertRaises(chrome.NoBrowser):
+                chrome.pick_profile(d, {"profile"} | {"profile-%d" % i for i in range(2, chrome.PROFILES + 1)})
+
+    @unittest.skipIf(os.name == "nt", "Chrome's lock is a link on macOS and Linux")
+    def test_lock(self):
+        import socket
+        with tempfile.TemporaryDirectory() as d:
+            prof = os.path.join(d, "profile")
+            os.makedirs(prof)
+            lock = os.path.join(prof, "SingletonLock")
+            os.symlink("%s-%d" % (socket.gethostname(), os.getpid()), lock)  # held by a live process
+            self.assertTrue(chrome.profile_locked(prof))
+            self.assertEqual(chrome.pick_profile(d, set()), os.path.join(d, "profile-2"))
+            os.remove(lock)
+            os.symlink("%s-%d" % (socket.gethostname(), 2 ** 22 + 12345), lock)  # left by a gone one
+            self.assertFalse(chrome.profile_locked(prof))
+            os.remove(lock)
+            os.symlink("elsewhere-%d" % os.getpid(), lock)  # another computer's (a shared home)
+            self.assertFalse(chrome.profile_locked(prof))
+
+
 class PicturesTest(unittest.TestCase):
     snap = {"pics": [[0, 0, 120, 64, "a cat", "img"], [85, 3, 20, 10, "", "svg"], [0, 100, 160, 80, "map", "frame"]]}
 
