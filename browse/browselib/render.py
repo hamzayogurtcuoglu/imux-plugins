@@ -284,8 +284,9 @@ def page_fields(grid: Grid, top: int, rows: int, snap: Dict, cw: float, ch: floa
                               color, None, ITALIC if extra else 0, limit=col + span)
 
 
-# Pictures smaller than this (cells) stay pixels in the text view: icons.
-PIC_MIN = (4, 2)
+# Pictures smaller than this (cells) stay pixels in the text view: icons and
+# logos, which a box with a cut word would only hide.
+PIC_MIN = (12, 4)
 
 
 def pic_rects(snap: Dict, cw: float, ch: float, cols: int, rows: int, inner: bool = False):

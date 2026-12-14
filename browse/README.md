@@ -57,9 +57,10 @@ grid to it, so its lines follow each other row after row instead of every other 
 get a little squeezed for it. To keep the pictures' proportions instead, set `"fit": false`.
 
 **Pictures.** In a terminal that shows sixel, through an i-mux whose engine keeps sixel
-images, a page's pictures are drawn as pictures. Elsewhere each picture is a box of its colour
-that says what it shows (its description, or its file's name) — the text around it stays sharp
-— and Alt+P shows them as half-block pixels instead. Set `"pictures"` to keep a choice.
+images, a page's pictures are drawn as pictures. Elsewhere they are half-block pixels (two per
+cell: coarse, but a logo or a photo is still recognisable), and Alt+P turns the big ones into
+boxes of their colour that say what they show (their description, or their file's name). Set
+`"pictures"` to keep a choice.
 
 **What covers the text.** Text under a dialog, a sticky bar or a captcha's frame is not drawn
 over it: what is on top of the page is what you see.
@@ -164,7 +165,7 @@ servers with hot reload do not need it).
 }
 ```
 
-`pictures`: `auto` (pictures where the terminal shows sixel, else boxes), `boxes`, `pixels` or
+`pictures`: `auto` (pictures where the terminal shows sixel, else pixels), `boxes`, `pixels` or
 `sixel`. `agent_drive`: `false` refuses agents.
 
 `search` must be an https address with `%s` where the words go. `zoom` is 0 (50%) to 9 (200%),

@@ -76,9 +76,10 @@ class Pictures:
             self.cell_px = (r.values[1], r.values[0])
 
     def pic_mode(self) -> str:
-        """boxes, pixels or sixel."""
+        """boxes, pixels or sixel. Without sixel, pixels: a logo or a photo in
+        half blocks is still recognisable, a box of one colour is not."""
         if self.pictures == "auto":
-            return "sixel" if self.sixel_ok else "boxes"
+            return "sixel" if self.sixel_ok else "pixels"
         return self.pictures
 
     def cycle_pictures(self) -> None:

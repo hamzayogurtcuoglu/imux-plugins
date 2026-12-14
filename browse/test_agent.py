@@ -98,22 +98,25 @@ class ReplyTest(unittest.TestCase):
 
 
 class PicturesTest(unittest.TestCase):
-    snap = {"pics": [[0, 0, 80, 64, "a cat", "img"], [85, 3, 20, 10, "", "svg"], [0, 100, 160, 80, "map", "frame"]]}
+    snap = {"pics": [[0, 0, 120, 64, "a cat", "img"], [85, 3, 20, 10, "", "svg"], [0, 100, 160, 80, "map", "frame"]]}
 
     def test_rects(self):
         rects = render.pic_rects(self.snap, 8, 16, 40, 20)
         self.assertEqual(rects[0][:2], ("frame", "map"))  # biggest first
-        self.assertIn(("img", "a cat", 0, 0, 10, 4), rects)
+        self.assertIn(("img", "a cat", 0, 0, 15, 4), rects)
         inner = render.pic_rects({"pics": [[4, 4, 80, 64, "", "img"]]}, 8, 16, 40, 20, inner=True)
         self.assertEqual(inner, [("img", "", 1, 1, 10, 4)])
 
     def test_boxes_say_what_the_picture_is(self):
         g = Grid(40, 20)
         render.page_pictures(g, 0, 20, self.snap, 8, 16)
-        row = "".join(g.get(x, 1)[0] for x in range(10))
+        row = "".join(g.get(x, 1)[0] for x in range(15))
         self.assertIn("▣ a cat", row)
         self.assertNotIn("▣", "".join(g.get(x, 7)[0] for x in range(20)))  # a frame stays as it is
-        self.assertEqual(g.get(11, 0)[0], " ")  # the icon too small for a box
+        self.assertEqual(g.get(16, 0)[0], " ")  # the icon too small for a box
+        small = Grid(40, 20)
+        render.page_pictures(small, 0, 20, {"pics": [[0, 0, 80, 48, "logo", "img"]]}, 8, 16)
+        self.assertEqual(small.get(1, 1)[0], " ")  # a logo stays pixels: no box hides it
 
     def fake(self):
         p = Pictures()
