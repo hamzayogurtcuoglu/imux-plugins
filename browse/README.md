@@ -71,15 +71,18 @@ pictures are cut from one screenshot of the whole view at your terminal's pixels
 part of the page made Chrome show that part zoomed while it took it, and the page was drawn in
 pieces), and each is made for the cell size the engine gives the pane, so a new font size
 gets new pictures. A picture's image takes the cells its edges cross too, except where text is
-drawn there, so an icon is sharp to its edges; up to 12 a page (the engine keeps 20 for all its
-panes). When Browse's pane is shown again (another window, a popup gone), it draws everything
-again, in case the engine let its pictures go. Elsewhere they are half-block pixels (two per
+drawn there, so an icon is sharp to its edges; icons a page draws with CSS (a background or a
+mask, its own or a `::before`'s) are pictures too, and one that loads late is taken again once
+it has; up to 12 a page (the engine keeps 20 for all its panes). When Browse's pane is shown
+again (another window, a popup gone), it draws everything again, in case the engine let its
+pictures go. Elsewhere they are half-block pixels (two per
 cell: coarse, but a logo or a photo is still recognisable), and Alt+P turns the big ones into
 boxes of their colour that say what they show (their description, or their file's name). Set
 `"pictures"` to keep a choice.
 
 **What covers the text.** Text under a dialog, a sticky bar or a captcha's frame is not drawn
-over it: what is on top of the page is what you see.
+over it: what is on top of the page is what you see. A control no one can see (a checkbox made
+invisible over a menu's button) covers nothing.
 
 **Pages that are pictures** (maps, canvas apps, games): *Text as pixels* in Ctrl+K draws the page
 as it is painted, text included.

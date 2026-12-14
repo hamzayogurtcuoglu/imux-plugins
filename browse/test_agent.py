@@ -21,7 +21,7 @@ os.environ.pop("TMUX", None)
 os.environ.pop("TMUX_PANE", None)
 
 from browselib import chrome, control, driver, places, png, render, sixel, term  # noqa: E402
-from browselib.pictures import SENTINEL, Job, Pictures, Want, cut, resize, sixel_rects  # noqa: E402
+from browselib.pictures import REFRESH, SENTINEL, Job, Pictures, Want, cut, resize, sig_differs, sixel_rects  # noqa: E402
 from browselib.render import Grid  # noqa: E402
 from browselib.term import Parser, Reply  # noqa: E402
 
@@ -363,6 +363,41 @@ class PicturesTest(unittest.TestCase):
         self.assertEqual((p.cell_px, p.sixel_cache, p.dirty), ((12, 24), {}, True))
         p._pic_ready(Job("k", "s", (0, 0, 1, 1), (10, 20), 4, 2), "<OLD>")  # made for the old size
         self.assertEqual(p.sixel_cache, {})
+
+    def test_noise_is_not_a_new_picture(self):
+        """Frames differ a little (one comes while a screenshot is taken): the
+        cells keep, and a picture is not captured again for it."""
+        old = [((255, 255, 255), (240, 240, 240)), ((10, 10, 10), (10, 10, 10))]
+        self.assertEqual(render.steady(old, [((254, 255, 253), (241, 239, 240)), ((40, 10, 10), (10, 10, 10))]),
+                         [old[0], ((40, 10, 10), (10, 10, 10))])
+        self.assertEqual(render.steady(None, old), old)
+        a = ((200, 200, 200), (30, 30, 30))
+        self.assertFalse(sig_differs(a, ((202, 199, 201), (31, 30, 29))))
+        self.assertTrue(sig_differs(a, ((200, 200, 200), (230, 160, 40))))  # an icon loaded there
+        self.assertTrue(sig_differs(a, a[:1]))
+
+    def test_a_changed_picture_is_captured_again_on_a_still_page(self):
+        """An icon that loads just after its capture: the page then keeps still
+        (nothing else paints), so a paint is asked for when it is due again."""
+        p = self.fake()
+        p.active, p.sixel_jobs = unittest.mock.Mock(sid="s"), queue.Queue()
+        timers = []
+        p.later = lambda delay, fn: timers.append((delay, fn))
+        p.sixel_cache["k"] = {"seq": "<BLANK>", "at": time.time(), "sig": 1, "new": False}
+        p.sixel_shown["k"] = w = Want("k", 0, 0, 4, 2, (0, 0, 1, 1), (9, 9, 9), sig=2)  # what it shows changed
+        p.sixel_wanted = [w]
+        g = Grid(10, 6)
+        p.pic_cover(g)
+        p.pic_paint(g, g)
+        self.assertEqual((len(timers), p.sixel_pending), (1, set()))  # too soon: a paint later
+        self.assertAlmostEqual(timers[0][0], REFRESH, delta=0.2)
+        p.pic_paint(g, g)
+        self.assertEqual(len(timers), 1)  # one is coming
+        timers[0][1]()
+        self.assertTrue(p.dirty)
+        p.sixel_cache["k"]["at"] -= REFRESH + 0.1  # that paint, a second on
+        p.pic_paint(g, g)
+        self.assertEqual((p.sixel_pending, p.sixel_jobs.get_nowait().key), ({"k"}, "k"))  # captured again
 
     def test_the_same_picture_is_not_sent_again(self):
         p = self.fake()

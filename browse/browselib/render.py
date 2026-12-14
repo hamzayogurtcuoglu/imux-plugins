@@ -155,6 +155,25 @@ class Pixels:
         return (r // n, g // n, b // n)
 
 
+def steady(old: Optional[Sequence[Tuple[RGB, RGB]]], new: List[Tuple[RGB, RGB]], tol: int = 9) -> List[Tuple[RGB, RGB]]:
+    """new, with each cell whose halves moved no more than tol (over their
+    three channels) kept as it was in old: a frame differs a little from the
+    one before it (Chrome sends one while a screenshot is taken), and a cell
+    written again for nothing is a write, and takes away an image beside it
+    (the engine writes again the cells between two it writes)."""
+    if not old or len(old) != len(new):
+        return new
+    out = []
+    for o, n in zip(old, new):
+        (a, b), (c, d) = o, n
+        if (abs(a[0] - c[0]) + abs(a[1] - c[1]) + abs(a[2] - c[2]) <= tol
+                and abs(b[0] - d[0]) + abs(b[1] - d[1]) + abs(b[2] - d[2]) <= tol):
+            out.append(o)
+        else:
+            out.append(n)
+    return out
+
+
 def page_cells(grid: Grid, top: int, rows: int, blocks: Sequence[Tuple[RGB, RGB]]) -> None:
     """The page's pixels into rows top.. of grid, a half block a cell."""
     cols = grid.cols

@@ -81,6 +81,7 @@ class Tab:
         self.loading = False
         self.frame: Optional[str] = None      # the newest screencast frame (base64 PNG)
         self.blocks = None                     # its cells' colours
+        self.last_blocks = None                # those of the frame before it (render.steady)
         self.frame_size = (0, 0)
         self.snap: Dict[str, Any] = {}
         self.snap_busy = False
@@ -1451,7 +1452,8 @@ class App(driver.Driver, pictures.Pictures):
             try:
                 w, h, rgb = png.decode(base64.b64decode(tab.frame))
                 tab.frame_size = (w, h)
-                tab.blocks = render.Pixels(w, h, rgb).blocks(self.cols, rows)
+                tab.blocks = render.steady(tab.last_blocks, render.Pixels(w, h, rgb).blocks(self.cols, rows))
+                tab.last_blocks = tab.blocks
             except (ValueError, Exception):
                 tab.blocks = None
         if tab.blocks and len(tab.blocks) == self.cols * rows:

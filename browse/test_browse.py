@@ -475,6 +475,9 @@ class DrawTest(unittest.TestCase):
             self.assertIn("Başlık", "".join(c[0] for c in a.screen.cells))
 
 
+ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Crect width='20' height='20' fill='orange'/%3E%3C/svg%3E"
+
+
 @unittest.skipUnless(os.environ.get("BROWSE_NO_CHROME") != "1", "browser tests turned off")
 class BrowserTest(unittest.TestCase):
     """The real thing: a headless browser, a page made here, its text read back."""
@@ -492,7 +495,15 @@ class BrowserTest(unittest.TestCase):
             f.write('<!doctype html><meta charset="utf-8"><body style="margin:0;background:#103050;font:16px sans-serif">'
                     '<p style="color:#ffcc00;margin:0">Merhaba dünya</p><a href="#x" style="color:#fff">bağlantı</a>'
                     '<div style="width:1px;height:1px;overflow:hidden;position:absolute">gizli</div>'
-                    '<input value="yazı" style="margin-top:20px"></body>')
+                    '<input value="yazı" style="margin-top:20px">'
+                    '<style>.i{position:absolute;top:180px;width:20px;height:20px}'
+                    '.a{left:10px;background-image:url("%s")}.m{left:40px;background:#fff;-webkit-mask-image:url("%s");mask-image:url("%s")}'
+                    '.t{left:70px;background-image:url("%s")}.p{left:100px}.p::before{content:"";position:absolute;inset:0;'
+                    'background:#fff;-webkit-mask-image:url("%s");mask-image:url("%s")}</style>'
+                    '<span class="i a"></span><span class="i m"></span><span class="i t">ab</span><span class="i p"></span>'
+                    '<span class="i a" style="left:130px"></span>'
+                    '<input type="checkbox" style="position:absolute;left:126px;top:176px;width:28px;height:28px;margin:0;opacity:0">'
+                    '</body>' % ((ICON,) * 6))
         return places.file_url(p)
 
     def drive(self, pipe):
@@ -525,6 +536,10 @@ class BrowserTest(unittest.TestCase):
                 link = snap["styles"][snap["runs"][texts.index("bağlantı")][5]]
                 self.assertTrue(link[4] & 2)
                 self.assertEqual([f[4:6] for f in snap["fields"]], [["input", "yazı"]])
+                # Icons drawn by a background or a mask, their own or a ::before's, are pictures; one with words is not.
+                # One under a checkbox no one sees (a menu's button) is still seen.
+                self.assertEqual(sorted((round(p[0]), p[5]) for p in snap["pics"]),
+                                 [(10, "bg"), (40, "bg"), (100, "bg"), (130, "bg")])
                 # The pixels carry no text: the page's background colour only.
                 c.call("Page.startScreencast", {"format": "png", "maxWidth": 100, "maxHeight": 60}, session=sid)
                 while True:

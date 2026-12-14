@@ -173,7 +173,8 @@ SNAPSHOT = r"""
     try { fieldOf(el); } finally { for (let i = f0; i < fields.length; i++) fieldEl.set(fields[i], el); }
   };
   // A picture: [x, y, w, h, label, kind]; kind img, video, canvas, svg, bg (a
-  // background picture), frame (another page in it).
+  // background picture, or an icon drawn by a background or a mask), frame
+  // (another page in it).
   const pic = (el, kind, label) => {
     if (pics.length > 300) return;
     const r = el.getBoundingClientRect();
@@ -238,9 +239,21 @@ SNAPSHOT = r"""
       else if (tag === 'IFRAME' || tag === 'EMBED' || tag === 'OBJECT') pic(n, 'frame', n.title || n.getAttribute('aria-label'));
       else if (tag !== 'HTML' && tag !== 'BODY' && pics.length <= 300) {
         const r = n.getBoundingClientRect();
-        if (r.width >= 40 && r.height >= 40 && visible(r)) {
-          const bi = getComputedStyle(n).backgroundImage;
-          if (bi && bi.includes('url(')) pic(n, 'bg', n.getAttribute('aria-label') || n.title);
+        // A big background picture, or an icon: a small element without words
+        // of its own drawn by a picture in its background or its mask, or in
+        // those of its ::before or ::after (Google's chips, Wikipedia's icons),
+        // a picture as much as an img is.
+        const big = r.width >= 40 && r.height >= 40;
+        const icon = !big && r.width >= 12 && r.height >= 12 && r.width <= 64 && r.height <= 64 && !n.textContent.trim();
+        if ((big || icon) && visible(r)) {
+          const url = (cs) => (cs.backgroundImage || '').includes('url(') ||
+            (icon && ((cs.webkitMaskImage || cs.maskImage || '').includes('url(') || (cs.content || '').includes('url(')));
+          let drawn = url(getComputedStyle(n));
+          for (const pe of icon && !drawn ? ['::before', '::after'] : []) {
+            const ps = getComputedStyle(n, pe);
+            if (ps.content && ps.content !== 'none' && ps.content !== 'normal' && url(ps)) { drawn = true; break; }
+          }
+          if (drawn) pic(n, 'bg', n.getAttribute('aria-label') || n.title);
         }
       }
       if (n.shadowRoot) walk(n.shadowRoot);
@@ -254,11 +267,21 @@ SNAPSHOT = r"""
     for (let e = el; e; e = e.parentElement || (e.getRootNode && e.getRootNode().host) || null) if (e === top) return true;
     return false;
   };
+  // An element one cannot see over it covers nothing: a checkbox made
+  // invisible over a menu's button (Wikipedia's), a file input over its own.
+  const seeThrough = (e) => { const cs = getComputedStyle(e); return parseFloat(cs.opacity) < 0.05 || cs.visibility !== 'visible'; };
   const onTop = (el, x, y) => {
     if (x < 0 || y < 0 || x >= W || y >= H) return true;
+    const related = (e) => e === el || within(e, el) || within(el, e);
     let top = document.elementFromPoint(x, y);
     while (top && top.shadowRoot) { const inner = top.shadowRoot.elementFromPoint(x, y); if (!inner || inner === top) break; top = inner; }
-    if (!top || top === el || within(top, el) || within(el, top)) return true;
+    if (!top || related(top)) return true;
+    if (seeThrough(top)) {
+      for (const e of document.elementsFromPoint(x, y)) {
+        if (related(e)) return true;
+        if (!seeThrough(e)) break;
+      }
+    }
     return getComputedStyle(el).pointerEvents === 'none';
   };
   const keep = (list, els, mid) => list.filter((r) => { const el = els.get(r); if (!el) return true; const [x, y] = mid(r); return onTop(el, x, y); });

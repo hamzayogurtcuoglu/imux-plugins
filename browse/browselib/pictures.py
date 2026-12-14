@@ -34,10 +34,21 @@ FILL_NOISE = 48  # how far the colour of the cells under a shown image moves and
                  # screencast's noise): writing them again removes the image, and it is sent again
 DEFAULT_CELL_PX = (10, 20)
 REFRESH = 1.0  # seconds between two captures of a picture whose pixels changed
+SIG_NOISE = 24  # how far a cell under a picture moves and it is the same picture (the screencast's noise)
 RETRY = 1.0    # seconds before a picture that could not be cut is asked again
 SCALE = (0.5, 2.0)  # a screenshot's pixels a CSS px: half at least, twice at most
 ENGINE_EVERY = 5.0  # seconds between two questions to the engine (another terminal may attach)
 SENTINEL = ("\x00", None, None, 0)
+
+
+def sig_differs(a, b) -> bool:
+    """Whether what the screencast shows of a picture changed (sig: its cells'
+    colours): a cell moved more than SIG_NOISE. Frames differ a little, one
+    made while a screenshot was taken too: noise is not a new picture, or
+    each capture would ask for the next one."""
+    if not isinstance(a, tuple) or not isinstance(b, tuple) or len(a) != len(b):
+        return a != b
+    return any(abs(p[0] - q[0]) + abs(p[1] - q[1]) + abs(p[2] - q[2]) > SIG_NOISE for p, q in zip(a, b))
 
 
 class Want:
@@ -163,6 +174,7 @@ class Pictures:
         self.sixel_wanted: List[Want] = []
         self.sixel_jobs: "queue.Queue" = queue.Queue()
         self.sixel_pending: set = set()
+        self.sixel_wake = 0.0  # when a paint was asked for, to capture a picture again
         self.in_engine = False  # the engine answered: its word decides, not DA1
         threading.Thread(target=self._pic_worker, name="pictures", daemon=True).start()
         threading.Thread(target=self._engine_watch, name="engine", daemon=True).start()
@@ -282,8 +294,7 @@ class Pictures:
             shown = self.sixel_shown.get(key)
             if shown is not None and sum(abs(a - b) for a, b in zip(shown.fill, fill)) <= FILL_NOISE:
                 fill = shown.fill
-            sig = hash(tuple(g.get(x, top + y) for y in range(r0, r1) for x in range(c0, c1)))
-            self.sixel_wanted.append(Want(key, c0, top + r0, c1, top + r1, clip, fill, sig))
+            self.sixel_wanted.append(Want(key, c0, top + r0, c1, top + r1, clip, fill, tuple(cells)))
 
     def pic_cover(self, g: Grid) -> None:
         """Plain cells under the sixel images, over any text drawn there."""
@@ -313,8 +324,11 @@ class Pictures:
         now = time.time()
         for key, w in wanted.items():
             c = self.sixel_cache.get(key)
-            if c is None or now - c["at"] > (RETRY if not c["seq"] else REFRESH if c["sig"] != w.sig else float("inf")):
+            wait = None if c is None else RETRY if not c["seq"] else REFRESH if sig_differs(c["sig"], w.sig) else None
+            if c is None or (wait is not None and now - c["at"] > wait):
                 self._pic_request(w)
+            elif wait is not None:
+                self._pic_wake(c["at"] + wait - now + 0.05)
             if c is None or not c["seq"] or w.r1 >= g.rows:
                 continue  # nothing to show; or it would reach the last line, which scrolls the pane
             touched = old is None or key not in self.sixel_shown or c.get("new") or any(
@@ -328,6 +342,21 @@ class Pictures:
                 if k not in wanted:
                     del self.sixel_cache[k]
         return old, "".join(out)
+
+    def _pic_wake(self, delay: float) -> None:
+        """A paint in delay seconds, when a picture that changed (an icon loaded
+        after it was captured) or could not be cut is due to be captured again:
+        a page that keeps still paints nothing else."""
+        now = time.time()
+        later = getattr(self, "later", None)
+        if later is None or getattr(self, "sixel_wake", 0.0) > now:
+            return  # one is coming: that paint asks again if it must
+        self.sixel_wake = now + delay
+        later(delay, self._pic_woken)
+
+    def _pic_woken(self) -> None:
+        self.sixel_wake = 0.0
+        self.dirty = True
 
     # --- the pictures' pixels --------------------------------------------------------
 
