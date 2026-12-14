@@ -6,7 +6,7 @@ no image decoder. Pixels come out as RGB bytes (alpha laid over white).
 
 import struct
 import zlib
-from typing import Tuple
+from typing import Optional, Tuple
 
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
 CHANNELS = {0: 1, 2: 3, 4: 2, 6: 4}  # colour type -> channels
@@ -16,8 +16,10 @@ class PNGError(ValueError):
     pass
 
 
-def decode(data: bytes) -> Tuple[int, int, bytes]:
-    """(width, height, RGB bytes) of the PNG data."""
+def decode(data: bytes, rows: Optional[int] = None) -> Tuple[int, int, bytes]:
+    """(width, height, RGB bytes) of the PNG data; only its first rows when
+    rows says how many (the pictures of a screenshot of the whole view are
+    seldom at its bottom)."""
     if not data.startswith(SIGNATURE):
         raise PNGError("not a PNG")
     pos = len(SIGNATURE)
@@ -38,12 +40,15 @@ def decode(data: bytes) -> Tuple[int, int, bytes]:
     if depth != 8 or ctype not in CHANNELS or interlace:
         raise PNGError("unsupported PNG (depth %s, colour type %s, interlace %s)" % (depth, ctype, interlace))
     ch = CHANNELS[ctype]
-    raw = zlib.decompress(b"".join(idat))
+    if rows is not None:
+        height = max(min(height, rows), 0)
     stride = width * ch
-    if len(raw) < (stride + 1) * height:
+    need = (stride + 1) * height
+    raw = zlib.decompressobj().decompress(b"".join(idat), need) if need else b""
+    if len(raw) < need:
         raise PNGError("short image data")
-    rows = unfilter(raw, width, height, ch)
-    return width, height, to_rgb(rows, ch)
+    px = unfilter(raw, width, height, ch)
+    return width, height, to_rgb(px, ch)
 
 
 def unfilter(raw: bytes, width: int, height: int, ch: int) -> bytearray:

@@ -65,7 +65,11 @@ are drawn as pictures. Browse asks the engine, not the terminal: the engine answ
 questions for itself, and knows the terminal you look through (`#{sixel_support}`,
 `#{client_termfeatures}`, the cell's size); it asks again now and then, so attaching from
 another terminal changes it. Each picture gets a palette of its own: its exact colours when it
-has 255 or fewer, else 255 chosen from it (median cut), so a photo looks like a photo. Elsewhere they are half-block pixels (two per
+has 255 or fewer, else 255 chosen from it (median cut), so a photo looks like a photo. The
+pictures are cut from one screenshot of the whole view at your terminal's pixels (one of a
+part of the page made Chrome show that part zoomed while it took it, and the page was drawn in
+pieces), and each is made for the cell size the engine gives the pane, so a new font size
+gets new pictures. Elsewhere they are half-block pixels (two per
 cell: coarse, but a logo or a photo is still recognisable), and Alt+P turns the big ones into
 boxes of their colour that say what they show (their description, or their file's name). Set
 `"pictures"` to keep a choice.

@@ -19,6 +19,8 @@ from .term import Key, Mouse, Paste, Reply
 
 # The zoom: how much larger than the page's own text a cell shows it.
 ZOOMS = [0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
+FRAME_SHAPE = 0.03  # how far a frame's width to height may be from the view's
+ODD_FRAMES = 1.0    # seconds frames of another shape are skipped
 DEFAULT_ZOOM = 4
 # CSS pixels a cell stands for before the page's text is measured: a
 # character of 16 px text is about 8 wide, a cell is twice as tall as wide.
@@ -94,6 +96,7 @@ class Tab:
         self.text_on = True
         self.base = BASE_CELL   # CSS px a cell is at zoom 1: fitted to the page's text
         self.fitted = False
+        self.odd_since = 0.0    # since when its frames are not the view's shape
 
     def name(self) -> str:
         if self.title:
@@ -436,6 +439,24 @@ class App(driver.Driver, pictures.Pictures):
             self.active.crashed = False
             self.conn.fire("Page.reload", {"ignoreCache": hard}, session=self.active.sid)
 
+    def frame_fits(self, tab: Tab, meta: Dict[str, Any]) -> bool:
+        """Whether a screencast frame shows the view: not what Chrome shows while
+        it takes a screenshot of a part of the page or of all of it (another
+        shape), nor a view from before a resize. Such frames are skipped, for a
+        second at most (a view that keeps another shape is the view)."""
+        vw, vh = self.viewport(tab)
+        try:
+            dw, dh = float(meta.get("deviceWidth") or 0), float(meta.get("deviceHeight") or 0)
+        except (TypeError, ValueError):
+            dw = dh = 0.0
+        if dw <= 0 or dh <= 0 or vw <= 0 or vh <= 0 or abs(dw * vh / (dh * vw) - 1) <= FRAME_SHAPE:
+            tab.odd_since = 0.0
+            return True
+        now = time.time()
+        if not tab.odd_since:
+            tab.odd_since = now
+        return now - tab.odd_since >= ODD_FRAMES
+
     def tab_of(self, sid: Optional[str]) -> Optional[Tab]:
         for t in self.tabs:
             if t.sid == sid:
@@ -452,8 +473,7 @@ class App(driver.Driver, pictures.Pictures):
         tab = self.tab_of(sid)
         if method == "Page.screencastFrame":
             self.conn.fire("Page.screencastFrameAck", {"sessionId": p["sessionId"]}, session=sid)
-            self.frame_n += 1
-            if tab:
+            if tab and self.frame_fits(tab, p.get("metadata") or {}):
                 tab.frame, tab.blocks = p["data"], None
                 if tab is self.active:
                     self.snapshot(tab, soon=True)
@@ -1348,9 +1368,16 @@ class App(driver.Driver, pictures.Pictures):
                     text += "\n\n" + note.strip()
                 self.deliver(text, "the screenshot")
             self.ask("A note for the agent with the screenshot (Enter sends):", send)
-        # Twice the CSS pixels: sharp enough for an agent to read the text.
-        self.conn.fire("Page.captureScreenshot", {"format": "png", "clip": {"x": 0, "y": 0, "width": w, "height": h, "scale": 2},
-                                                  "captureBeyondViewport": False}, session=tab.sid, callback=self.reply(got))
+        def shoot(msg):
+            # The view where the page is scrolled to, all of it (a part would show
+            # zoomed in the terminal while Chrome takes it), at twice the CSS
+            # pixels: sharp enough for an agent to read the text.
+            vv = (msg.get("result") or {}).get("cssVisualViewport") or {}
+            clip = {"x": vv.get("pageX", 0), "y": vv.get("pageY", 0), "width": vv.get("clientWidth") or w,
+                    "height": vv.get("clientHeight") or h, "scale": 2}
+            self.conn.fire("Page.captureScreenshot", {"format": "png", "clip": clip, "captureBeyondViewport": False},
+                           session=tab.sid, callback=self.reply(got))
+        self.conn.fire("Page.getLayoutMetrics", session=tab.sid, callback=self.reply(shoot))
 
     def send_console(self) -> None:
         tab = self.active

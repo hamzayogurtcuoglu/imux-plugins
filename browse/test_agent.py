@@ -20,8 +20,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.pop("TMUX", None)
 os.environ.pop("TMUX_PANE", None)
 
-from browselib import chrome, control, driver, places, render, sixel, term  # noqa: E402
-from browselib.pictures import SENTINEL, Pictures, Want, resize  # noqa: E402
+from browselib import chrome, control, driver, places, png, render, sixel, term  # noqa: E402
+from browselib.pictures import SENTINEL, Job, Pictures, Want, cut, resize  # noqa: E402
 from browselib.render import Grid  # noqa: E402
 from browselib.term import Parser, Reply  # noqa: E402
 
@@ -163,7 +163,8 @@ class EngineTest(unittest.TestCase):
     def test_engine_decides(self):
         p = Pictures()
         p.sixel_ok, p.cell_px, p.sixel_cache, p.dirty, p.in_engine = False, None, {"k": 1}, False, False
-        p._engine_said(term.EngineView(True, (9, 18)))
+        with unittest.mock.patch.object(term, "cell_pixels", lambda: None):  # Windows: no pixels from the pane
+            p._engine_said(term.EngineView(True, (9, 18)))
         self.assertTrue(p.sixel_ok and p.in_engine and p.dirty)
         self.assertEqual((p.cell_px, p.sixel_cache), ((9, 18), {}))
         p.pic_reply(Reply("da", (62, 22)))  # the engine's own DA1 says nothing of the terminal
@@ -226,13 +227,13 @@ class PicturesTest(unittest.TestCase):
     def fake(self):
         p = Pictures()
         p.sixel_wanted, p.sixel_shown, p.sixel_pending, p.sixel_cache = [], {}, set(), {}
-        p.frame_n, p.active = 0, None
+        p.active, p.in_engine, p.cell_px, p.dirty = None, False, (10, 20), False
         return p
 
     def test_sends_again_when_a_cell_under_it_changed(self):
         p = self.fake()
         w = Want("k", 2, 2, 6, 4, (0, 0, 1, 1), (9, 9, 9))
-        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "frame": 0, "new": True}
+        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "sig": None, "new": True}
         g = Grid(10, 6)
         p.sixel_wanted = [w]
         p.pic_cover(g)
@@ -254,12 +255,119 @@ class PicturesTest(unittest.TestCase):
     def test_not_under_a_menu(self):
         p = self.fake()
         w = Want("k", 0, 0, 4, 2, (0, 0, 1, 1), (9, 9, 9))
-        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "frame": 0, "new": True}
+        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "sig": None, "new": True}
         p.sixel_wanted = [w]
         g = Grid(10, 6)
         p.pic_cover(g)
         g.text(1, 1, "menu", (0, 0, 0), (200, 200, 200))
         self.assertEqual(p.pic_paint(None, g)[1], "")
+
+    def test_never_down_to_the_last_line(self):
+        """An image that reaches the screen's last line makes the engine scroll
+        the whole pane (tmux's screen_write_sixelimage): it is not sent."""
+        p = self.fake()
+        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "sig": None, "new": True}
+        p.sixel_wanted = [Want("k", 0, 4, 4, 6, (0, 0, 1, 1), (9, 9, 9))]
+        g = Grid(10, 6)
+        p.pic_cover(g)
+        self.assertEqual(p.pic_paint(None, g)[1], "")
+        p.sixel_wanted = [Want("k", 0, 3, 4, 5, (0, 0, 1, 1), (9, 9, 9))]
+        g = Grid(10, 6)
+        p.pic_cover(g)
+        self.assertIn("<IMG>", p.pic_paint(None, g)[1])
+
+    def test_a_new_cell_size_in_the_pane(self):
+        """In an engine, the pane's pixels say the cell the engine sizes images
+        with: when it changes, nothing made for the old one is sent."""
+        p = self.fake()
+        p.in_engine = True
+        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "sig": None, "new": True}
+        p.sixel_wanted = [Want("k", 0, 0, 4, 2, (0, 0, 1, 1), (9, 9, 9))]
+        g = Grid(10, 6)
+        p.pic_cover(g)
+        with unittest.mock.patch.object(term, "cell_pixels", lambda: (12, 24)):
+            self.assertEqual(p.pic_paint(None, g)[1], "")
+        self.assertEqual((p.cell_px, p.sixel_cache, p.dirty), ((12, 24), {}, True))
+        p._pic_ready(Job("k", "s", (0, 0, 1, 1), (10, 20), 4, 2), "<OLD>")  # made for the old size
+        self.assertEqual(p.sixel_cache, {})
+
+    def test_the_same_picture_is_not_sent_again(self):
+        p = self.fake()
+        p.sixel_pending = {"k"}
+        p._pic_ready(Job("k", "s", (0, 0, 1, 1), (10, 20), 4, 2, sig=1), "<IMG>")
+        self.assertTrue(p.sixel_cache["k"]["new"])
+        p.sixel_wanted = [Want("k", 0, 0, 4, 2, (0, 0, 1, 1), (9, 9, 9), sig=1)]
+        g = Grid(10, 6)
+        p.pic_cover(g)
+        self.assertIn("<IMG>", p.pic_paint(None, g)[1])
+        p.dirty = False
+        p._pic_ready(Job("k", "s", (0, 0, 1, 1), (10, 20), 4, 2, sig=1), "<IMG>")  # captured again: no change
+        self.assertFalse(p.sixel_cache["k"]["new"] or p.dirty)
+        self.assertEqual(p.pic_paint(g, g)[1], "")
+
+    def test_cut(self):
+        # The view at page y 300, 2 pixels a CSS px: a clip at page y 310 is 20 px down.
+        self.assertEqual(cut(200, 100, (0, 300), 2, (10, 310, 30, 20)), (20, 20, 80, 60))
+        self.assertIsNone(cut(200, 100, (0, 300), 2, (10, 280, 30, 20)))  # above the view now
+        self.assertIsNone(cut(200, 100, (0, 300), 2, (90, 310, 30, 20)))  # past its right edge
+        self.assertEqual(cut(200, 100, (0, 0), 2, (0, 0, 100, 50.2)), (0, 0, 200, 100))  # rounding at the edges
+
+    def test_one_screenshot_of_the_whole_view(self):
+        """The pictures are cut from one screenshot of the whole view: one of a
+        part makes Chrome show that part zoomed while it takes it, and the
+        screencast sends it as a frame (the page drawn in pieces)."""
+        calls = []
+        w, h = 100 * 5 // 4, 60 * 5 // 4  # the view (100 x 60 CSS px) at 1.25 pixels a CSS px
+        rgb = bytearray(w * h * 3)
+        for y in range(h):
+            for x in range(w):
+                rgb[(y * w + x) * 3:(y * w + x) * 3 + 3] = bytes((200, 0, 0)) if x < w // 2 else bytes((0, 0, 200))
+        shot = png.encode(w, h, bytes(rgb))
+
+        class Conn:
+            def call(self, method, params=None, session=None, timeout=0):
+                calls.append((method, params))
+                if method == "Page.getLayoutMetrics":
+                    return {"cssVisualViewport": {"pageX": 0, "pageY": 500, "clientWidth": 100, "clientHeight": 60, "scale": 1}}
+                import base64
+                return {"data": base64.b64encode(shot).decode()}
+        p = self.fake()
+        p.conn = Conn()
+        # Two pictures, cells of 8 x 16 CSS px shown as 10 x 20 pixels: 2 x 1 cells each.
+        left = Job("a", "s", (0, 516, 16, 16), (10, 20), 2, 1)
+        right = Job("b", "s", (80, 516, 16, 16), (10, 20), 2, 1)
+        got = dict((j.key, seq) for j, seq in p._pic_capture("s", [left, right]))
+        shots = [c for c in calls if c[0] == "Page.captureScreenshot"]
+        self.assertEqual(len(shots), 1)
+        self.assertEqual(shots[0][1]["clip"], {"x": 0.0, "y": 500.0, "width": 100.0, "height": 60.0, "scale": 1.25})
+        pw, ph, px = sixel_decode(got["a"])
+        self.assertEqual((pw, ph, px[(5, 5)]), (20, 20, (199, 0, 0)))
+        self.assertEqual(sixel_decode(got["b"])[2][(5, 5)], (0, 0, 199))
+        self.assertEqual(dict((j.key, seq) for j, seq in p._pic_capture("s", [Job("c", "s", (0, 400, 16, 16), (10, 20), 2, 1)])), {"c": ""})
+
+    def test_png_rows(self):
+        data = png.encode(3, 4, bytes(range(36)))
+        self.assertEqual(png.decode(data, rows=2), (3, 2, bytes(range(18))))
+        self.assertEqual(png.decode(data), (3, 4, bytes(range(36))))
+
+
+class FrameTest(unittest.TestCase):
+    """A frame of another shape than the view (Chrome taking a screenshot of a
+    part of the page or all of it, or a resize) is not drawn as the view."""
+
+    def test_frame_fits(self):
+        from browselib.app import App, Tab
+        app = unittest.mock.Mock()
+        app.viewport = lambda tab: (1096, 656)
+        tab = Tab("t", "s")
+        fits = lambda meta: App.frame_fits(app, tab, meta)
+        self.assertTrue(fits({"deviceWidth": 1096, "deviceHeight": 656}))
+        self.assertTrue(fits({"deviceWidth": 1370, "deviceHeight": 820}))  # the whole view, more pixels
+        self.assertFalse(fits({"deviceWidth": 375, "deviceHeight": 125}))  # a part of it, zoomed
+        self.assertTrue(tab.odd_since > 0)
+        tab.odd_since -= 2  # still that shape a while later: the view is that shape
+        self.assertTrue(fits({"deviceWidth": 375, "deviceHeight": 125}))
+        self.assertTrue(fits({}))  # a frame that does not say
 
 
 class RobotTest(unittest.TestCase):

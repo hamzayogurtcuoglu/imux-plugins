@@ -5,14 +5,23 @@ view), or as half blocks.
 Sixel images sit on the screen's cells: writing a cell an image covers
 removes the image (the engine keeps them as tmux does), so the cells under
 an image are drawn plain and kept, and the image is sent again whenever a
-cell under it was written, its picture changed or it moved."""
+cell under it was written, its picture changed or it moved.
+
+The pixels come from one screenshot of the whole view, at the terminal's
+pixels, the pictures cut from it: a screenshot of a part of the page makes
+Chrome show the view zoomed to that part while it takes it, and the
+screencast sends that zoomed view as a frame (the page drawn in pieces).
+An image is made for the cell size the engine sizes it with (a pane's
+pixels, as the engine gives them): one made for another size would take
+more lines than it covers, and an image that reaches the last line scrolls
+the whole pane."""
 
 import base64
 import os
 import queue
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from . import png, render, sixel, term
 from .render import Grid
@@ -20,16 +29,53 @@ from .render import Grid
 MODES = ("auto", "boxes", "pixels", "sixel")
 MAX_IMAGES = 8
 DEFAULT_CELL_PX = (10, 20)
-REFRESH = 2.0  # seconds between two captures of a picture that changes
+REFRESH = 1.0  # seconds between two captures of a picture whose pixels changed
+RETRY = 1.0    # seconds before a picture that could not be cut is asked again
+SCALE = (0.5, 2.0)  # a screenshot's pixels a CSS px: half at least, twice at most
 ENGINE_EVERY = 5.0  # seconds between two questions to the engine (another terminal may attach)
 SENTINEL = ("\x00", None, None, 0)
 
 
 class Want:
-    """A picture to show as sixel: its cells, the page px it covers."""
+    """A picture to show as sixel: its cells, the page px it covers, and what
+    the screencast shows of it (sig: when that changes, the picture did)."""
 
-    def __init__(self, key, c0: int, r0: int, c1: int, r1: int, clip: Tuple[float, float, float, float], fill):
+    def __init__(self, key, c0: int, r0: int, c1: int, r1: int, clip: Tuple[float, float, float, float], fill, sig=None):
         self.key, self.c0, self.r0, self.c1, self.r1, self.clip, self.fill = key, c0, r0, c1, r1, clip, fill
+        self.sig = sig
+
+
+class Job:
+    """A picture's pixels to get, for the cell size cell (pixels)."""
+
+    def __init__(self, key, sid, clip: Tuple[float, float, float, float], cell: Tuple[int, int], cols: int, rows: int, sig=None):
+        self.key, self.sid, self.clip, self.cell, self.cols, self.rows, self.sig = key, sid, clip, cell, cols, rows, sig
+
+    @property
+    def size(self) -> Tuple[int, int]:
+        return self.cols * self.cell[0], self.rows * self.cell[1]
+
+
+def crop(w: int, rgb: bytes, x0: int, y0: int, x1: int, y1: int) -> bytes:
+    """The part x0..x1, y0..y1 of RGB bytes w pixels wide."""
+    stride = w * 3
+    return b"".join(rgb[y * stride + x0 * 3:y * stride + x1 * 3] for y in range(y0, y1))
+
+
+def cut(w: int, h: int, view: Tuple[float, float], scale: float, clip: Tuple[float, float, float, float]):
+    """Where a clip (page CSS px) is in a screenshot of the view at page
+    position view, scale pixels a CSS px, w x h: (x0, y0, x1, y1), or None
+    when it is not all in it (the page scrolled since)."""
+    x, y, cw, ch = clip
+    fx0, fy0 = (x - view[0]) * scale, (y - view[1]) * scale
+    fx1, fy1 = fx0 + cw * scale, fy0 + ch * scale
+    if fx0 < -1 or fy0 < -1 or fx1 > w + 1 or fy1 > h + 1:
+        return None
+    x0, y0 = max(int(round(fx0)), 0), max(int(round(fy0)), 0)
+    x1, y1 = min(int(round(fx1)), w), min(int(round(fy1)), h)
+    if x1 - x0 < 1 or y1 - y0 < 1:
+        return None
+    return x0, y0, x1, y1
 
 
 def resize(w: int, h: int, rgb: bytes, nw: int, nh: int) -> bytes:
@@ -56,12 +102,11 @@ class Pictures:
         self.pictures = mode if mode in MODES else "auto"
         self.sixel_ok = False
         self.cell_px: Optional[Tuple[int, int]] = term.cell_pixels()
-        self.sixel_cache: Dict[Any, Dict[str, Any]] = {}  # key -> {seq, at, frame}
+        self.sixel_cache: Dict[Any, Dict[str, Any]] = {}  # key -> {seq, at, sig, new}
         self.sixel_shown: Dict[Any, Want] = {}           # on the screen now
         self.sixel_wanted: List[Want] = []
         self.sixel_jobs: "queue.Queue" = queue.Queue()
         self.sixel_pending: set = set()
-        self.frame_n = 0
         self.in_engine = False  # the engine answered: its word decides, not DA1
         threading.Thread(target=self._pic_worker, name="pictures", daemon=True).start()
         threading.Thread(target=self._engine_watch, name="engine", daemon=True).start()
@@ -79,13 +124,32 @@ class Pictures:
 
     def _engine_said(self, v) -> None:
         self.in_engine = True
-        if v.cell and v.cell != self.cell_px:
-            self.cell_px = v.cell
-            self.sixel_cache.clear()
-            self.dirty = True
+        if v.cell and not term.cell_pixels():
+            self._cell_is(v.cell)  # the pane's own size in pixels decides where it says
         if v.sixel != self.sixel_ok:
             self.sixel_ok = v.sixel
             self.dirty = True
+
+    def _cell_is(self, cell: Tuple[int, int]) -> bool:
+        """A cell's size in pixels changed: the images made for the old one go
+        (they would take another number of lines). Whether it changed."""
+        if cell == self.cell_px:
+            return False
+        self.cell_px = cell
+        self.sixel_cache.clear()
+        self.dirty = True
+        return True
+
+    def pic_cell_check(self) -> bool:
+        """In an engine: a pane's pixels are its cells' times the window's cell,
+        the size the engine sizes images with (window_pane_send_resize). Asked
+        of the pane itself (a call, no process), so a new size (another font,
+        another terminal) is seen before an image is made or sent for the old
+        one. Whether it changed."""
+        if not (self.in_engine or os.environ.get("TMUX")):
+            return False
+        cell = term.cell_pixels()
+        return bool(cell) and self._cell_is(cast(Tuple[int, int], cell))
 
     def pic_ask(self) -> None:
         """Asks the terminal whether it shows sixel and how big a cell is."""
@@ -139,10 +203,11 @@ class Pictures:
             cells = [render.cell_bg(g, x, top + y) for y in range(r0, r1) for x in range(c0, c1)]
             n = len(cells)
             fill = (sum(c[0] for c in cells) // n, sum(c[1] for c in cells) // n, sum(c[2] for c in cells) // n)
-            # Page coordinates: a screenshot's clip is where it is on the page, not in the view.
+            # Page coordinates: where it is on the page, not in the view (the page may scroll).
             clip = (c0 * cw + snap.get("sx", 0), r0 * ch + snap.get("sy", 0), (c1 - c0) * cw, (r1 - r0) * ch)
             key = (url, c0, r0, c1, r1, round(snap.get("sy", 0)))
-            self.sixel_wanted.append(Want(key, c0, top + r0, c1, top + r1, clip, fill))
+            sig = hash(tuple(g.get(x, top + y) for y in range(r0, r1) for x in range(c0, c1)))
+            self.sixel_wanted.append(Want(key, c0, top + r0, c1, top + r1, clip, fill, sig))
 
     def pic_cover(self, g: Grid) -> None:
         """Plain cells under the sixel images, over any text drawn there."""
@@ -166,13 +231,16 @@ class Pictures:
                         old.set(x, y, SENTINEL)
         for w in gone:
             self.sixel_shown.pop(w.key, None)
+        if wanted and self.pic_cell_check():
+            return old, ""  # made for another cell size: made again
         out = []
+        now = time.time()
         for key, w in wanted.items():
             c = self.sixel_cache.get(key)
-            if c is None or (self.frame_n > c["frame"] and time.time() - c["at"] > REFRESH):
+            if c is None or now - c["at"] > (RETRY if not c["seq"] else REFRESH if c["sig"] != w.sig else float("inf")):
                 self._pic_request(w)
-            if c is None:
-                continue
+            if c is None or not c["seq"] or w.r1 >= g.rows:
+                continue  # nothing to show; or it would reach the last line, which scrolls the pane
             touched = old is None or key not in self.sixel_shown or c.get("new") or any(
                 old.get(x, y) != g.get(x, y) for y in range(w.r0, w.r1) for x in range(w.c0, w.c1))
             if touched:
@@ -191,27 +259,64 @@ class Pictures:
         if w.key in self.sixel_pending or not self.active:
             return
         self.sixel_pending.add(w.key)
-        cpw, cph = self.cell_px or DEFAULT_CELL_PX
-        self.sixel_jobs.put((w.key, self.active.sid, w.clip, (w.c1 - w.c0) * cpw, (w.r1 - w.r0) * cph, self.frame_n))
+        cell = cast(Tuple[int, int], self.cell_px or DEFAULT_CELL_PX)
+        self.sixel_jobs.put(Job(w.key, self.active.sid, w.clip, cell, w.c1 - w.c0, w.r1 - w.r0, w.sig))
 
     def _pic_worker(self) -> None:
         while True:
-            key, sid, clip, pw, ph, frame = self.sixel_jobs.get()
-            seq = ""
-            try:
-                x, y, cw, chh = clip
-                scale = max(pw / cw, ph / chh) if cw and chh else 1
-                r = self.conn.call("Page.captureScreenshot", {
-                    "format": "png", "optimizeForSpeed": True, "captureBeyondViewport": False,
-                    "clip": {"x": x, "y": y, "width": cw, "height": chh, "scale": min(scale, 4)}}, session=sid, timeout=10)
-                w, h, rgb = png.decode(base64.b64decode(r.get("data", "")))
-                seq = sixel.encode(pw, ph, resize(w, h, rgb, pw, ph))
-            except Exception:
-                seq = ""
-            self.post("call", self._pic_ready, key, seq, frame)
+            jobs = [self.sixel_jobs.get()]
+            while True:  # all that wait: one screenshot for them
+                try:
+                    jobs.append(self.sixel_jobs.get_nowait())
+                except queue.Empty:
+                    break
+            by_tab: Dict[Any, List[Job]] = {}
+            for j in jobs:
+                by_tab.setdefault(j.sid, []).append(j)
+            for sid, js in by_tab.items():
+                for j, seq in self._pic_capture(sid, js):
+                    self.post("call", self._pic_ready, j, seq)
 
-    def _pic_ready(self, key, seq: str, frame: int) -> None:
-        self.sixel_pending.discard(key)
-        if seq:
-            self.sixel_cache[key] = {"seq": seq, "at": time.time(), "frame": frame, "new": True}
+    def _pic_capture(self, sid, jobs: List[Job]) -> List[Tuple[Job, str]]:
+        """One screenshot of the whole view, as the screencast shows it, and the
+        pictures cut from it ("" for one not in the view now)."""
+        try:
+            vv = self.conn.call("Page.getLayoutMetrics", session=sid, timeout=5).get("cssVisualViewport") or {}
+            view = (float(vv.get("pageX", 0)), float(vv.get("pageY", 0)))
+            vw, vh = float(vv.get("clientWidth", 0)), float(vv.get("clientHeight", 0))
+            if vw < 1 or vh < 1 or abs(float(vv.get("scale", 1)) - 1) > 0.01:
+                return [(j, "") for j in jobs]
+            scale = max(SCALE[0], min(SCALE[1], max(max(j.size[0] / j.clip[2], j.size[1] / j.clip[3]) for j in jobs)))
+            # The whole view, the scale only changes its pixels: what the screencast
+            # sends while Chrome takes it is still the view.
+            r = self.conn.call("Page.captureScreenshot", {
+                "format": "png", "optimizeForSpeed": True, "captureBeyondViewport": False,
+                "clip": {"x": view[0], "y": view[1], "width": vw, "height": vh, "scale": scale}}, session=sid, timeout=10)
+            bottom = max(j.clip[1] + j.clip[3] for j in jobs) - view[1]
+            w, h, rgb = png.decode(base64.b64decode(r.get("data", "")), rows=int(bottom * scale) + 2)
+        except Exception:
+            return [(j, "") for j in jobs]
+        out = []
+        for j in jobs:
+            part = cut(w, h, view, scale, j.clip)
+            seq = ""
+            if part:
+                x0, y0, x1, y1 = part
+                pw, ph = j.size
+                try:
+                    seq = sixel.encode(pw, ph, resize(x1 - x0, y1 - y0, crop(w, rgb, x0, y0, x1, y1), pw, ph))
+                except ValueError:
+                    seq = ""
+            out.append((j, seq))
+        return out
+
+    def _pic_ready(self, j: Job, seq: str) -> None:
+        self.sixel_pending.discard(j.key)
+        if j.cell != (self.cell_px or DEFAULT_CELL_PX):
+            self.dirty = True  # made for the old cell size: asked again
+            return
+        old = self.sixel_cache.get(j.key)
+        same = old is not None and old["seq"] == seq
+        self.sixel_cache[j.key] = {"seq": seq, "at": time.time(), "sig": j.sig, "new": old["new"] if same else bool(seq)}
+        if not same:
             self.dirty = True
