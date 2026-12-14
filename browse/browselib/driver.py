@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import queue
+import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -201,6 +202,8 @@ class Driver:
     # --- the actions ------------------------------------------------------------------
 
     def agent_do(self, action: str, args: List[str], caller: str) -> Tuple[bool, str]:
+        if action == "front":  # prefix u, the rail's icon: this browser, shown
+            return self.front()
         if not getattr(self, "drive_on", True):
             return False, "The person at the browser turned agent driving off."
         if not self.active:
@@ -219,6 +222,24 @@ class Driver:
         if page and not f.get("--no-snapshot"):
             said = said + "\n\n" + self.page_for_agent()
         return True, said
+
+    def front(self) -> Tuple[bool, str]:
+        """Brings this browser's tab (and pane) to the front, through the
+        engine it runs in."""
+        from . import term
+        pane = os.environ.get("TMUX_PANE", "")
+        exe = term.engine_bin()
+        if not pane or not exe or not os.environ.get("TMUX"):
+            return False, "not in an engine"
+        for cmd in (["select-window", "-t", pane], ["select-pane", "-t", pane]):
+            try:
+                r = subprocess.run([exe] + cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError) as e:
+                return False, str(e)
+            if r.returncode != 0:
+                return False, r.stderr.decode("utf-8", "replace").strip() or "the engine refused"
+        self.post("call", lambda: setattr(self, "dirty", True))
+        return True, "shown"
 
     def act_help(self, args, f, who):
         from .control import USAGE

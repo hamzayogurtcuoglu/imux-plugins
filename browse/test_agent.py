@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Tests never ask the engine they may run in (the owner's): only fakes.
@@ -77,9 +78,34 @@ class SixelTest(unittest.TestCase):
     def test_dither_keeps_the_average(self):
         w, h = 32, 12
         grey = bytes([100, 100, 100]) * (w * h)
-        _, _, px = sixel_decode(sixel.encode(w, h, grey))
+        _, _, px = sixel_decode(sixel.encode(w, h, grey, fixed=True))
         avg = sum(p[0] for p in px.values()) / len(px)
         self.assertLess(abs(avg - 100), 12)
+        _, _, px = sixel_decode(sixel.encode(w, h, grey))  # its own palette: the colour itself
+        self.assertEqual(set(px.values()), {(99, 99, 99)})  # 100 on sixel's 0..100 scale, and back
+
+    def test_own_palette_is_closer(self):
+        """A photo-like picture: its own palette is closer to it than the
+        fixed cube, and quick."""
+        import random
+        rnd = random.Random(1)
+        w, h = 120, 90
+        rgb = bytearray()
+        for y in range(h):
+            for x in range(w):
+                rgb += bytes((min(255, max(0, 2 * x + rnd.randint(-6, 6))), 255 * y // h, (x + 2 * y) % 256))
+        rgb = bytes(rgb)
+
+        def error(seq):
+            _, _, px = sixel_decode(seq)
+            return sum(abs(px[(x, y)][c] - rgb[(y * w + x) * 3 + c]) for y in range(h) for x in range(w) for c in range(3)) / (w * h * 3)
+        t = time.time()
+        own = sixel.encode(w, h, rgb)
+        took = time.time() - t
+        fixed = sixel.encode(w, h, rgb, fixed=True)
+        self.assertLess(error(own), error(fixed) * 0.5)
+        self.assertLess(took, 1.0)
+        self.assertLessEqual(len(re.findall(r"#\d+;2;", own)), sixel.COLOURS)  # colours defined
 
     def test_refuses_nothing_and_too_big(self):
         with self.assertRaises(ValueError):
@@ -282,6 +308,28 @@ class ControlTest(unittest.TestCase):
         self.assertEqual(control.send(d, "click", ["3"], "%5", 5), (200, "did click 3"))
         self.assertEqual(self.calls, [("click", ["3"], "%5")])
         self.assertEqual(control.send(d, "bad", [], "", 5)[0], 422)
+
+    def test_show_brings_the_open_one(self):
+        """prefix u and the icon: the project's open browser is asked to come
+        to the front; with none in the project, a new one opens in a tab."""
+        import browse
+        env = {"IMUX_PROJECT": "/p", "IMUX_PANE": "%9"}
+        with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch("subprocess.run") as run:
+            self.assertEqual(browse.show(self.dir), 0)
+            run.assert_not_called()
+        self.assertEqual(self.calls, [("front", [], "%9")])
+        if os.name == "nt":
+            return
+        log = os.path.join(self.dir, "argv")
+        imux = os.path.join(self.dir, "imux")
+        with open(imux, "w") as f:
+            f.write("#!/bin/sh\nprintf '%%s ' \"$@\" > %s\n" % log)
+        os.chmod(imux, 0o700)
+        with unittest.mock.patch.dict(os.environ, dict(env, IMUX_PROJECT="/other", IMUX_BIN=imux)):
+            self.assertEqual(browse.show(self.dir), 0)
+        with open(log) as f:
+            self.assertEqual(f.read().strip(), "plugin run browse open --pane %9")
+        self.assertEqual(len(self.calls), 1)  # the other project's browser was not asked
 
     def raw(self, headers, body=b'{"action": "snapshot"}'):
         c = http.client.HTTPConnection("127.0.0.1", self.s.port, timeout=5)

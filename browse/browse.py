@@ -7,6 +7,7 @@ with tabs, an address bar, find, zoom and a console. What you point at goes
 to the agent: an element, a screenshot, the console's errors, the page.
 
   browse.py open [address]   the browser, in the terminal it runs in
+  browse.py show             the project's open browser to the front, else a new one in a tab
   browse.py agent <action>   an agent drives the browser beside it (agent help)
   browse.py doctor           which browser it would use, and the terminal
 
@@ -93,12 +94,38 @@ def agent(argv, data: str) -> int:
     return 0 if status == 200 else 1
 
 
+def show(data: str) -> int:
+    """prefix u and the rail's icon (in the background): the project's open
+    browser brought to the front, or a new one in a tab when none runs."""
+    import subprocess
+    from browselib import control
+    project = os.environ.get("IMUX_PROJECT", "")
+    pane = os.environ.get("IMUX_PANE", "")
+    for d in control.browsers(os.path.join(data, "ctl")):  # the newest first
+        if project and d.get("project") != project:
+            continue
+        try:
+            status, _ = control.send(d, "front", [], pane, 5)
+        except OSError:
+            continue
+        if status == 200:
+            return 0
+    imux = os.environ.get("IMUX_BIN", "")
+    if not imux:
+        print("Browse runs in i-mux: open it with prefix u or its icon on the left panel.", file=sys.stderr)
+        return 1
+    argv = [imux, "plugin", "run", "browse", "open"] + (["--pane", pane] if pane else [])
+    return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
+
+
 def main(argv) -> int:
     cmd = argv[1] if len(argv) > 1 else "open"
     data = data_dir()
     cfg = config(data)
     if cmd == "agent":
         return agent(argv, data)
+    if cmd == "show":
+        return show(data)
     if cmd == "doctor":
         try:
             print("browser:", chrome.find(str(cfg.get("chrome") or os.environ.get("IMUX_BROWSE_CHROME", ""))))

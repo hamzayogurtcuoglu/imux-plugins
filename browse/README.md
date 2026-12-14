@@ -23,9 +23,10 @@ tells which one it found). Edge comes with Windows.
 
 ## Open it
 
-- **prefix u** (for URL: press the prefix, Ctrl+b, let go, then u): a tab of the project, the
-  whole width of the window.
+- **prefix u** (for URL: press the prefix, Ctrl+b, let go, then u): the project's browser, in
+  a tab the whole width of the window; when one is open already, it comes to the front.
 - **🌐 Browse** on the left panel's rail (i-mux 0.108.0 or newer): the same, with a click.
+- *Open a new browser window* (pane menu → Plugins…): another one, with a profile of its own.
 - *Open the browser beside the agent* (pane menu → Plugins…): a pane beside the agent.
 - An agent that drives it opens one beside itself when none is open.
 
@@ -63,7 +64,8 @@ images (0.109.0 or newer; not on native Windows, whose console drops sixel), a p
 are drawn as pictures. Browse asks the engine, not the terminal: the engine answers a program's
 questions for itself, and knows the terminal you look through (`#{sixel_support}`,
 `#{client_termfeatures}`, the cell's size); it asks again now and then, so attaching from
-another terminal changes it. Elsewhere they are half-block pixels (two per
+another terminal changes it. Each picture gets a palette of its own: its exact colours when it
+has 255 or fewer, else 255 chosen from it (median cut), so a photo looks like a photo. Elsewhere they are half-block pixels (two per
 cell: coarse, but a logo or a photo is still recognisable), and Alt+P turns the big ones into
 boxes of their colour that say what they show (their description, or their file's name). Set
 `"pictures"` to keep a choice.
@@ -80,7 +82,11 @@ own browser (Ctrl+K → *Open in your browser*), or search with another engine.
 
 ## Your agent drives it
 
-An agent runs, from its shell:
+An agent finds Browse among its tools: with i-mux 0.110.0 or newer, i-mux's MCP server lists
+`browse_agent`, so an agent opens a browser beside itself, reads pages, clicks and types on its
+own while you watch, each action outlined and said on the status line. Ask it to check your
+app in the browser, or to look something up. Without the MCP server, an agent runs the same
+from its shell:
 
 ```sh
 imux plugin run browse agent -- open localhost:3000

@@ -1,10 +1,13 @@
 """Pictures as sixel (D200): a page's pictures drawn as pictures in a
 terminal that shows sixel, through an engine that keeps them (i-mux-core
-C12.19). Pure Python, a fixed palette with ordered dithering: no colour
-search per pixel, so a picture the size of a terminal is encoded in a
-fraction of a second."""
+C12.19). Pure Python. Each picture gets a palette of its own (M175): its
+exact colours when it has 255 or fewer (a logo, a diagram), else 255 found
+by median cut on its colours at 5 bits a channel (a photo), every pixel
+mapped by a table, not a search. The fixed 252-colour cube with ordered
+dithering is kept for tests and as a fallback."""
 
 import re
+from collections import Counter
 from typing import List, Tuple
 
 # The palette: 6 levels of red, 7 of green (the eye sees green best), 6 of
@@ -68,16 +71,81 @@ def indices(w: int, h: int, rgb: bytes) -> bytearray:
     return out
 
 
-def encode(w: int, h: int, rgb: bytes) -> str:
+COLOURS = 255  # a picture's own palette at most (registers 0..254)
+
+
+def _pct(v: float) -> int:
+    return round(v * 100 / 255)
+
+
+def quantize(w: int, h: int, rgb: bytes, colours: int = COLOURS) -> Tuple[bytearray, List[Tuple[int, int, int]]]:
+    """The picture's own palette (in 0..100) and each pixel's index in it."""
+    n = w * h
+    rs, gs, bs = rgb[0:3 * n:3], rgb[1:3 * n:3], rgb[2:3 * n:3]
+    exact = Counter(zip(rs, gs, bs))
+    if len(exact) <= colours:
+        cols = list(exact)
+        where = {c: i for i, c in enumerate(cols)}
+        return bytearray(map(where.__getitem__, zip(rs, gs, bs))), [(_pct(r), _pct(g), _pct(b)) for r, g, b in cols]
+    keys = [(r >> 3) << 10 | (g >> 3) << 5 | (b >> 3) for r, g, b in zip(rs, gs, bs)]
+    counts = Counter(keys)
+    # Boxes of (r5, g5, b5, count); the one to split is the widest weighted by
+    # its pixels, cut at its weighted median on its widest channel.
+    boxes = [[((k >> 10) & 31, (k >> 5) & 31, k & 31, c) for k, c in counts.items()]]
+
+    def spread(box):
+        widths = [max(e[i] for e in box) - min(e[i] for e in box) for i in range(3)]
+        ch = max(range(3), key=widths.__getitem__)
+        return widths[ch], ch
+
+    info = [spread(boxes[0]) + (sum(e[3] for e in boxes[0]),)]
+    while len(boxes) < colours:
+        best, score = -1, 0
+        for i, (width, _, total) in enumerate(info):
+            if width > 0 and width * total > score:
+                best, score = i, width * total
+        if best < 0:
+            break
+        box, (_, ch, total) = boxes[best], info[best]
+        box.sort(key=lambda e: e[ch])
+        half, acc, cut = total / 2, 0, 1
+        for j, e in enumerate(box):
+            acc += e[3]
+            if acc >= half:
+                cut = min(max(j + 1, 1), len(box) - 1)
+                break
+        a, b = box[:cut], box[cut:]
+        boxes[best] = a
+        info[best] = spread(a) + (sum(e[3] for e in a),)
+        boxes.append(b)
+        info.append(spread(b) + (sum(e[3] for e in b),))
+    lut = bytearray(32768)
+    pal = []
+    for i, box in enumerate(boxes):
+        total = sum(e[3] for e in box)
+        r = sum((e[0] * 8 + 4) * e[3] for e in box) / total
+        g = sum((e[1] * 8 + 4) * e[3] for e in box) / total
+        b = sum((e[2] * 8 + 4) * e[3] for e in box) / total
+        pal.append((_pct(r), _pct(g), _pct(b)))
+        for e in box:
+            lut[e[0] << 10 | e[1] << 5 | e[2]] = i
+    return bytearray(map(lut.__getitem__, keys)), pal
+
+
+def encode(w: int, h: int, rgb: bytes, fixed: bool = False) -> str:
     """The picture (w x h, RGB bytes) as a sixel sequence: DCS q … ST. Raster
-    attributes give its size, so the terminal knows it before the data."""
+    attributes give its size, so the terminal knows it before the data. Its
+    own palette, or the fixed cube with dithering (fixed)."""
     if w <= 0 or h <= 0 or w * h > MAX_PIXELS or len(rgb) < w * h * 3:
         raise ValueError("no picture to encode")
-    ix = indices(w, h, rgb)
+    if fixed:
+        ix, pal = indices(w, h, rgb), _PALETTE
+    else:
+        ix, pal = quantize(w, h, rgb)
     used = sorted(set(ix))
     parts = ['\x1bP0;1;0q"1;1;%d;%d' % (w, h)]
     for c in used:
-        r, g, b = _PALETTE[c]
+        r, g, b = pal[c]
         parts.append("#%d;2;%d;%d;%d" % (c, r, g, b))
     for band in range(0, h, 6):
         rows = min(6, h - band)

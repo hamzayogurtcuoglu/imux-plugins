@@ -1,18 +1,26 @@
 # imux-browse: a real browser in the terminal, that you and your agents use.
 id = "browse"
 name = "Browse"
-version = "0.2.4"
+version = "0.3.0"
 description = "A real browser in i-mux: pages as sharp text, pictures, tabs, find, console; your agent can drive it."
 min_imux = "0.108.0"
 requires = ["python3"]
 requires_windows = ["py"]
 
+# prefix u and the rail's icon: the project's open browser to the front, or a new one.
 [[command]]
-id = "open"
+id = "show"
 title = "Open the browser"
-in = "tab"
+in = "background"
 key = "u"
 rail = "🌐"
+run = ["python3", "${IMUX_PLUGIN_DIR}/browse.py", "show"]
+run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/browse.py", "show"]
+
+[[command]]
+id = "open"
+title = "Open a new browser window"
+in = "tab"
 run = ["python3", "${IMUX_PLUGIN_DIR}/browse.py", "open"]
 run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/browse.py", "open"]
 
@@ -27,7 +35,7 @@ run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/browse.py", "open"]
 #   imux plugin run browse agent -- help
 [[command]]
 id = "agent"
-title = "Drive the browser (for agents)"
+title = "Drive a real browser beside you: open pages, read them, click, type, screenshot (your user watches)"
 in = "here"
 run = ["python3", "${IMUX_PLUGIN_DIR}/browse.py", "agent"]
 run_windows = ["py", "-3", "${IMUX_PLUGIN_DIR}/browse.py", "agent"]
