@@ -25,7 +25,8 @@ tells which one it found). Edge comes with Windows.
 
 - **prefix u** (for URL: press the prefix, Ctrl+b, let go, then u): the project's browser, in
   a tab the whole width of the window; when one is open already, it comes to the front.
-- **🌐 Browse** on the left panel's rail (i-mux 0.108.0 or newer): the same, with a click.
+- **🌐 Browse** on the left panel's rail (i-mux 0.108.0 or newer): the same, with a click. With
+  i-mux's Nerd Font icons it is the editor's globe icon, in the rail's colours (i-mux 0.111.0).
 - *Open a new browser window* (pane menu → Plugins…): another one, with a profile of its own.
 - *Open the browser beside the agent* (pane menu → Plugins…): a pane beside the agent.
 - An agent that drives it opens one beside itself when none is open.
