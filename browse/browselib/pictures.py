@@ -17,17 +17,21 @@ more lines than it covers, and an image that reaches the last line scrolls
 the whole pane."""
 
 import base64
+import math
 import os
 import queue
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 from . import png, render, sixel, term
 from .render import Grid
 
 MODES = ("auto", "boxes", "pixels", "sixel")
-MAX_IMAGES = 8
+MAX_IMAGES = 12  # a page's images at most: the engine keeps 20 for all its panes, the oldest go
+EDGE = 0.15      # how much of an edge cell a picture covers for its image to take that cell
+FILL_NOISE = 48  # how far the colour of the cells under a shown image moves and they stay (the
+                 # screencast's noise): writing them again removes the image, and it is sent again
 DEFAULT_CELL_PX = (10, 20)
 REFRESH = 1.0  # seconds between two captures of a picture whose pixels changed
 RETRY = 1.0    # seconds before a picture that could not be cut is asked again
@@ -76,6 +80,58 @@ def cut(w: int, h: int, view: Tuple[float, float], scale: float, clip: Tuple[flo
     if x1 - x0 < 1 or y1 - y0 < 1:
         return None
     return x0, y0, x1, y1
+
+
+def sixel_rects(snap: Dict, cw: float, ch: float, cols: int, rows: int,
+                text: Callable[[int, int], bool] = lambda c, r: False) -> List[List[Tuple[int, int, int, int]]]:
+    """The cells each picture's image may go on, biggest picture first: for
+    each, the choices from the most cells to the fewest. The cells wholly
+    inside the picture are always its (text drawn there is covered); a cell
+    its edge crosses is too where the picture covers enough of it and no text
+    is drawn there (text(column, row), of the view's cells, says): the
+    screenshot has what is around the picture, so its edges are sharp, not
+    half blocks of it. A smaller choice is for when another picture is there."""
+
+    def covers(a0: float, a1: float, lo: float, hi: float) -> float:
+        return min(a1, hi) - max(a0, lo)
+
+    out = []
+    for p in snap.get("pics") or []:
+        x, y, w, h = (float(v) for v in p[:4])
+        if w <= 0 or h <= 0:
+            continue
+        tc0, tr0 = math.floor(x / cw), math.floor(y / ch)  # the cells it touches
+        tc1, tr1 = math.ceil((x + w) / cw), math.ceil((y + h) / ch)
+        ic0, ir0 = math.ceil(x / cw), math.ceil(y / ch)    # the cells wholly inside
+        ic1, ir1 = math.floor((x + w) / cw), math.floor((y + h) / ch)
+        sides = (
+            [ic0] + ([tc0] if tc0 < ic0 and covers(x, x + w, tc0 * cw, (tc0 + 1) * cw) >= EDGE * cw else []),
+            [ir0] + ([tr0] if tr0 < ir0 and covers(y, y + h, tr0 * ch, (tr0 + 1) * ch) >= EDGE * ch else []),
+            [ic1] + ([tc1] if tc1 > ic1 and covers(x, x + w, (tc1 - 1) * cw, tc1 * cw) >= EDGE * cw else []),
+            [ir1] + ([tr1] if tr1 > ir1 and covers(y, y + h, (tr1 - 1) * ch, tr1 * ch) >= EDGE * ch else []))
+
+        def edges_free(c0: int, r0: int, c1: int, r1: int) -> bool:
+            for r in range(r0, r1):
+                if ir0 <= r < ir1:  # a row inside: the cells left and right of the inside
+                    edge = list(range(c0, min(ic0, c1))) + list(range(max(ic1, c0), c1))
+                else:
+                    edge = list(range(c0, c1))
+                if any(text(c, r) for c in edge):
+                    return False
+            return True
+
+        choices = set()
+        for c0 in sides[0]:
+            for r0 in sides[1]:
+                for c1 in sides[2]:
+                    for r1 in sides[3]:
+                        rect = (max(c0, 0), max(r0, 0), min(c1, cols), min(r1, rows))
+                        if rect[2] > rect[0] and rect[3] > rect[1] and edges_free(*rect):
+                            choices.add(rect)
+        if choices:
+            out.append(sorted(choices, key=lambda r: (-(r[2] - r[0]) * (r[3] - r[1]), r)))
+    out.sort(key=lambda cs: -(cs[0][2] - cs[0][0]) * (cs[0][3] - cs[0][1]))
+    return out
 
 
 def resize(w: int, h: int, rgb: bytes, nw: int, nh: int) -> bytes:
@@ -156,6 +212,15 @@ class Pictures:
         self.term.write("\x1b[c\x1b[16t")
 
     def pic_reply(self, r) -> None:
+        if r.kind == "focus":
+            if r.values and r.values[0] and self.sixel_shown:
+                # Shown again (another window, a popup gone): the engine may have freed
+                # its images (it keeps 20 for all its panes, the oldest go), so all of
+                # it is drawn again, after a clear that frees what it still has.
+                self.screen = None
+                self.sixel_shown.clear()
+                self.dirty = True
+            return
         if self.in_engine or os.environ.get("TMUX"):
             return  # the engine's own answer, not the terminal's: ask_engine decides
         if r.kind == "da":
@@ -184,21 +249,29 @@ class Pictures:
 
     # --- drawing ---------------------------------------------------------------------
 
-    def pic_draw(self, g: Grid, top: int, rows: int, snap: Dict, cw: float, ch: float, url: str) -> None:
-        """After the page's pixels: boxes, or the cells sixel images go on."""
-        mode = self.pic_mode()
-        self.sixel_wanted = []
-        if mode == "boxes":
+    def pic_draw(self, g: Grid, top: int, rows: int, snap: Dict, cw: float, ch: float) -> None:
+        """Over the page's pixels, under its text: the pictures as boxes."""
+        if self.pic_mode() == "boxes":
             render.page_pictures(g, top, rows, snap, cw, ch)
+
+    def pic_place(self, g: Grid, top: int, rows: int, snap: Dict, cw: float, ch: float, url: str) -> None:
+        """Over the page's text: the cells sixel images go on, their edges
+        only where no text was drawn (a cell of text is neither a space nor a
+        half block of the pixels)."""
+        self.sixel_wanted = []
+        if self.pic_mode() != "sixel":
             return
-        if mode != "sixel":
-            return
+        text = lambda c, r: g.get(c, top + r)[0] not in (" ", "▀")
         taken: List[Tuple[int, int, int, int]] = []
-        for kind, label, c0, r0, c1, r1 in render.pic_rects(snap, cw, ch, g.cols, rows, inner=True):
-            if c1 - c0 < 2 or r1 - r0 < 1 or len(self.sixel_wanted) >= MAX_IMAGES:
+        for choices in sixel_rects(snap, cw, ch, g.cols, rows, text):
+            if len(self.sixel_wanted) >= MAX_IMAGES:
+                break
+            # The most cells no other picture has: with its edges, else fewer of them.
+            fits = [(c0, r0, c1, r1) for c0, r0, c1, r1 in choices if c1 - c0 >= 2 and r1 - r0 >= 1 and not any(
+                c0 < b[2] and b[0] < c1 and r0 < b[3] and b[1] < r1 for b in taken)]
+            if not fits:
                 continue
-            if any(c0 < b[2] and b[0] < c1 and r0 < b[3] and b[1] < r1 for b in taken):
-                continue
+            c0, r0, c1, r1 = fits[0]
             taken.append((c0, r0, c1, r1))
             cells = [render.cell_bg(g, x, top + y) for y in range(r0, r1) for x in range(c0, c1)]
             n = len(cells)
@@ -206,6 +279,9 @@ class Pictures:
             # Page coordinates: where it is on the page, not in the view (the page may scroll).
             clip = (c0 * cw + snap.get("sx", 0), r0 * ch + snap.get("sy", 0), (c1 - c0) * cw, (r1 - r0) * ch)
             key = (url, c0, r0, c1, r1, round(snap.get("sy", 0)))
+            shown = self.sixel_shown.get(key)
+            if shown is not None and sum(abs(a - b) for a, b in zip(shown.fill, fill)) <= FILL_NOISE:
+                fill = shown.fill
             sig = hash(tuple(g.get(x, top + y) for y in range(r0, r1) for x in range(c0, c1)))
             self.sixel_wanted.append(Want(key, c0, top + r0, c1, top + r1, clip, fill, sig))
 

@@ -14,9 +14,10 @@ from typing import Callable, List, NamedTuple, Optional, Tuple
 WINDOWS = sys.platform == "win32"
 
 # Modes turned on while running: the alternate screen, mouse with motion
-# (SGR), bracketed paste, focus left alone, cursor hidden.
-ENTER = "\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?25l\x1b[H\x1b[2J"
-LEAVE = "\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[0m\x1b[?1049l"
+# (SGR), bracketed paste, focus reports (the pane shown again: images drawn again),
+# cursor hidden.
+ENTER = "\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[?25l\x1b[H\x1b[2J"
+LEAVE = "\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[0m\x1b[?1049l"
 
 
 PASTE_END = "\x1b[201~"
@@ -47,7 +48,8 @@ class Paste(NamedTuple):
 class Reply(NamedTuple):
     """The terminal's answer to a question: kind "da" (CSI ? … c, the
     attributes it has; 4 is sixel) or "cell" (CSI 6 ; h ; w t, a cell's
-    size in pixels), with its numbers."""
+    size in pixels), with its numbers; or "focus" (CSI I: 1, CSI O: 0),
+    which it says by itself once asked (mode 1004)."""
     kind: str
     values: Tuple[int, ...]
 
@@ -160,7 +162,7 @@ class Parser:
             self.paste = []
             return None, used
         if final in "IO" and not params:
-            return None, used  # focus
+            return Reply("focus", (1 if final == "I" else 0,)), used  # the pane shown again, or left
         parts = params.split(";")
         if params.startswith("?") and final == "c":
             return Reply("da", tuple(int(v) for v in params[1:].split(";") if v.isdigit())), used

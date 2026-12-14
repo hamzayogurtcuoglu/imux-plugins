@@ -289,19 +289,15 @@ def page_fields(grid: Grid, top: int, rows: int, snap: Dict, cw: float, ch: floa
 PIC_MIN = (12, 4)
 
 
-def pic_rects(snap: Dict, cw: float, ch: float, cols: int, rows: int, inner: bool = False):
+def pic_rects(snap: Dict, cw: float, ch: float, cols: int, rows: int):
     """The snapshot's pictures as cell rectangles in the view, biggest first:
-    (kind, label, c0, r0, c1, r1), c1 and r1 past the end. inner: only the
-    cells wholly inside the picture (where a sixel image can go)."""
+    (kind, label, c0, r0, c1, r1), c1 and r1 past the end (the cells mostly
+    inside; pictures.sixel_rects is where a sixel image goes)."""
     out = []
     for p in snap.get("pics") or []:
         x, y, w, h, label, kind = p[:6]
-        if inner:
-            c0, r0 = int(-(-x // cw)), int(-(-y // ch))
-            c1, r1 = int((x + w) // cw), int((y + h) // ch)
-        else:
-            c0, r0 = int(round(x / cw)), int(round(y / ch))
-            c1, r1 = int(round((x + w) / cw)), int(round((y + h) / ch))
+        c0, r0 = int(round(x / cw)), int(round(y / ch))
+        c1, r1 = int(round((x + w) / cw)), int(round((y + h) / ch))
         c0, r0, c1, r1 = max(c0, 0), max(r0, 0), min(c1, cols), min(r1, rows)
         if c1 > c0 and r1 > r0:
             out.append((kind, label, c0, r0, c1, r1))

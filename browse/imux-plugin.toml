@@ -1,7 +1,7 @@
 # imux-browse: a real browser in the terminal, that you and your agents use.
 id = "browse"
 name = "Browse"
-version = "0.3.3"
+version = "0.3.4"
 description = "A real browser in i-mux: pages as sharp text, pictures, tabs, find, console; your agent can drive it."
 min_imux = "0.108.0"
 requires = ["python3"]

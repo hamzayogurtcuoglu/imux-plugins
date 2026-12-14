@@ -21,7 +21,7 @@ os.environ.pop("TMUX", None)
 os.environ.pop("TMUX_PANE", None)
 
 from browselib import chrome, control, driver, places, png, render, sixel, term  # noqa: E402
-from browselib.pictures import SENTINEL, Job, Pictures, Want, cut, resize  # noqa: E402
+from browselib.pictures import SENTINEL, Job, Pictures, Want, cut, resize, sixel_rects  # noqa: E402
 from browselib.render import Grid  # noqa: E402
 from browselib.term import Parser, Reply  # noqa: E402
 
@@ -210,8 +210,58 @@ class PicturesTest(unittest.TestCase):
         rects = render.pic_rects(self.snap, 8, 16, 40, 20)
         self.assertEqual(rects[0][:2], ("frame", "map"))  # biggest first
         self.assertIn(("img", "a cat", 0, 0, 15, 4), rects)
-        inner = render.pic_rects({"pics": [[4, 4, 80, 64, "", "img"]]}, 8, 16, 40, 20, inner=True)
-        self.assertEqual(inner, [("img", "", 1, 1, 10, 4)])
+
+    def test_an_image_takes_its_edges(self):
+        """The cells a picture's edges cross go to its image (sharp, not half
+        blocks of it), where no text is drawn there; a sliver stays."""
+        pic = {"pics": [[4, 4, 80, 40, "", "img"]]}  # cells of 8 x 16: inside 1..10 x 1..2
+        got = sixel_rects(pic, 8, 16, 40, 20)
+        self.assertEqual((len(got), got[0][0], got[0][-1]), (1, (0, 0, 11, 3), (1, 1, 10, 2)))
+        caption = lambda c, r: r == 2 and c < 8  # text on the bottom edge's row
+        self.assertEqual(sixel_rects(pic, 8, 16, 40, 20, caption)[0][0], (0, 0, 11, 2))
+        over = lambda c, r: r == 1 and 2 <= c < 9  # text inside the picture is covered
+        self.assertEqual(sixel_rects(pic, 8, 16, 40, 20, over)[0][0], (0, 0, 11, 3))
+        beside = lambda c, r: r == 1 and c >= 11  # a label right after it: the edge is still its
+        self.assertEqual(sixel_rects(pic, 8, 16, 40, 20, beside)[0][0], (0, 0, 11, 3))
+        on_edge = lambda c, r: r == 1 and c >= 10  # the label starts in the edge's cell
+        self.assertEqual(sixel_rects(pic, 8, 16, 40, 20, on_edge)[0][0], (0, 0, 10, 3))
+        sliver = {"pics": [[7.5, 0, 80.5, 32, "", "img"]]}  # half a pixel into column 0, into 10
+        self.assertEqual(sixel_rects(sliver, 8, 16, 40, 20)[0][0], (1, 0, 11, 2))
+        self.assertEqual(sixel_rects({"pics": [[0, 0, 16, 16, "", "img"]]}, 8, 16, 40, 20), [[(0, 0, 2, 1)]])
+        out = {"pics": [[-6, -6, 30, 30, "", "img"]]}  # partly out of the view: its cells in it
+        self.assertEqual(sixel_rects(out, 8, 16, 40, 20)[0][0], (0, 0, 3, 2))
+
+    def test_edges_give_way_to_another_picture(self):
+        p = self.fake()
+        p.pictures, p.sixel_ok = "sixel", True
+        snap = {"pics": [[0, 0, 84, 48, "", "img"], [86, 0, 30, 32, "", "img"]]}
+        g = Grid(40, 10)
+        p.pic_place(g, 0, 10, snap, 8, 16, "u")
+        got = [(w.c0, w.r0, w.c1, w.r1) for w in p.sixel_wanted]
+        self.assertEqual(got, [(0, 0, 11, 3), (11, 0, 15, 2)])  # the small one's left edge was taken
+
+    def test_drawn_text_keeps_its_cells(self):
+        """The text as drawn decides (a run pushed right, a centred label):
+        an image's edge does not take a cell with a letter in it."""
+        p = self.fake()
+        p.pictures, p.sixel_ok = "sixel", True
+        snap = {"pics": [[4, 4, 80, 40, "", "img"]]}
+        g = Grid(40, 10)
+        render.page_cells(g, 1, 9, [((250, 250, 250), (10, 10, 10))] * (40 * 9))  # half blocks: pixels, not text
+        g.text(10, 1 + 1, "Label", (0, 0, 0), None)  # in the right edge's cell, on row 1 of the view
+        p.pic_place(g, 1, 9, snap, 8, 16, "u")
+        self.assertEqual([(w.c0, w.r0, w.c1, w.r1) for w in p.sixel_wanted], [(0, 1, 10, 4)])
+
+    def test_shown_again_draws_the_images_again(self):
+        """Focus in (the pane shown again): the engine may have freed the
+        images (20 for all its panes), so everything is drawn again."""
+        p = self.fake()
+        p.screen, p.sixel_shown = Grid(4, 2), {"k": None}
+        p.pic_reply(Reply("focus", (0,)))
+        self.assertFalse(p.dirty)
+        p.pic_reply(Reply("focus", (1,)))
+        self.assertEqual((p.screen, p.sixel_shown, p.dirty), (None, {}, True))
+        self.assertEqual(Parser().feed("\x1b[I\x1b[O"), [Reply("focus", (1,)), Reply("focus", (0,))])
 
     def test_boxes_say_what_the_picture_is(self):
         g = Grid(40, 20)
@@ -251,6 +301,29 @@ class PicturesTest(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertEqual(old.get(2, 2), SENTINEL)
         self.assertEqual(p.sixel_shown, {})
+
+    def test_noise_does_not_send_an_image_again(self):
+        """The screencast's frames differ a little (a colour one off): the
+        cells under a shown image stay, so it is not removed and sent again."""
+        p = self.fake()
+        p.pictures, p.sixel_ok = "sixel", True
+        snap = {"pics": [[8, 16, 32, 32, "", "img"]]}
+
+        def page(c):
+            g = Grid(10, 6)
+            g.fill(0, 0, 10, 6, c)
+            p.pic_place(g, 0, 6, snap, 8, 16, "u")
+            p.pic_cover(g)
+            return g
+
+        g = page((200, 200, 200))
+        p.sixel_cache[p.sixel_wanted[0].key] = {"seq": "<IMG>", "at": time.time(), "sig": p.sixel_wanted[0].sig, "new": True}
+        self.assertIn("<IMG>", p.pic_paint(None, g)[1])
+        g2 = page((201, 200, 199))
+        self.assertEqual(p.pic_paint(g, g2)[1], "")
+        self.assertEqual(g2.get(1, 1), g.get(1, 1))
+        g3 = page((20, 20, 20))  # the picture's place changed: its cells do too
+        self.assertIn("<IMG>", p.pic_paint(g2, g3)[1])
 
     def test_not_under_a_menu(self):
         p = self.fake()

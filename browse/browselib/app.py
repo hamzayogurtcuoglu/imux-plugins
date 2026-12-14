@@ -1464,10 +1464,12 @@ class App(driver.Driver, pictures.Pictures):
             self.draw_welcome(g, top, rows)
             return
         if snap:
-            self.pic_draw(g, top, rows, snap, cw, ch, tab.url)
+            self.pic_draw(g, top, rows, snap, cw, ch)
         if snap and tab.text_on:
             render.page_text(g, top, rows, snap, cw, ch)
             render.page_fields(g, top, rows, snap, cw, ch)
+        if snap:
+            self.pic_place(g, top, rows, snap, cw, ch, tab.url)
         self.pic_cover(g)
         if snap and snap.get("sel"):
             render.page_boxes(g, top, rows, snap["sel"], cw, ch, ACCENT, 0.45)

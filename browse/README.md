@@ -70,7 +70,10 @@ has 255 or fewer, else 255 chosen from it (median cut), so a photo looks like a 
 pictures are cut from one screenshot of the whole view at your terminal's pixels (one of a
 part of the page made Chrome show that part zoomed while it took it, and the page was drawn in
 pieces), and each is made for the cell size the engine gives the pane, so a new font size
-gets new pictures. Elsewhere they are half-block pixels (two per
+gets new pictures. A picture's image takes the cells its edges cross too, except where text is
+drawn there, so an icon is sharp to its edges; up to 12 a page (the engine keeps 20 for all its
+panes). When Browse's pane is shown again (another window, a popup gone), it draws everything
+again, in case the engine let its pictures go. Elsewhere they are half-block pixels (two per
 cell: coarse, but a logo or a photo is still recognisable), and Alt+P turns the big ones into
 boxes of their colour that say what they show (their description, or their file's name). Set
 `"pictures"` to keep a choice.
