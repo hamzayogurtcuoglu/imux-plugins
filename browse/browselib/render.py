@@ -284,6 +284,50 @@ def page_fields(grid: Grid, top: int, rows: int, snap: Dict, cw: float, ch: floa
                               color, None, ITALIC if extra else 0, limit=col + span)
 
 
+# Pictures smaller than this (cells) stay pixels in the text view: icons.
+PIC_MIN = (4, 2)
+
+
+def pic_rects(snap: Dict, cw: float, ch: float, cols: int, rows: int, inner: bool = False):
+    """The snapshot's pictures as cell rectangles in the view, biggest first:
+    (kind, label, c0, r0, c1, r1), c1 and r1 past the end. inner: only the
+    cells wholly inside the picture (where a sixel image can go)."""
+    out = []
+    for p in snap.get("pics") or []:
+        x, y, w, h, label, kind = p[:6]
+        if inner:
+            c0, r0 = int(-(-x // cw)), int(-(-y // ch))
+            c1, r1 = int((x + w) // cw), int((y + h) // ch)
+        else:
+            c0, r0 = int(round(x / cw)), int(round(y / ch))
+            c1, r1 = int(round((x + w) / cw)), int(round((y + h) / ch))
+        c0, r0, c1, r1 = max(c0, 0), max(r0, 0), min(c1, cols), min(r1, rows)
+        if c1 > c0 and r1 > r0:
+            out.append((kind, label, c0, r0, c1, r1))
+    out.sort(key=lambda r: -(r[4] - r[2]) * (r[5] - r[3]))
+    return out
+
+
+def page_pictures(grid: Grid, top: int, rows: int, snap: Dict, cw: float, ch: float, skip=()) -> None:
+    """The text view (D200): a picture of the page as a box of its own colour
+    with what it shows, not a blur of half blocks; icons, another page in a
+    frame and the kinds in skip stay as they are."""
+    rects = pic_rects(snap, cw, ch, grid.cols, rows)
+    for kind, label, c0, r0, c1, r1 in reversed(rects):  # the small ones over the big
+        if kind == "frame" or kind in skip or c1 - c0 < PIC_MIN[0] or r1 - r0 < PIC_MIN[1]:
+            continue
+        cells = [cell_bg(grid, x, top + y) for y in range(r0, r1) for x in range(c0, c1)]
+        n = len(cells)
+        avg = (sum(c[0] for c in cells) // n, sum(c[1] for c in cells) // n, sum(c[2] for c in cells) // n)
+        bg = blend(avg, (128, 128, 128), 0.15)
+        grid.fill(c0, top + r0, c1 - c0, r1 - r0, bg)
+        name = {"video": "video", "canvas": "drawing", "svg": "picture", "bg": "picture"}.get(kind, "picture")
+        text = cut("▣ " + (label or name), c1 - c0 - (2 if c1 - c0 > 6 else 0))
+        x = c0 + (1 if c1 - c0 > 6 else 0)
+        y = top + r0 + (r1 - r0 - 1) // 2
+        grid.text(x, y, text, readable(blend(bg, BLACK if luminance(bg) > 0.4 else WHITE, 0.7), bg, 3.0), bg, ITALIC)
+
+
 def page_boxes(grid: Grid, top: int, rows: int, boxes, cw: float, ch: float, color: RGB, t: float) -> None:
     """Rectangles (page px) tinted: find's matches, the element picked."""
     for b in boxes:

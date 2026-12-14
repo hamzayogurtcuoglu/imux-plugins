@@ -1,12 +1,14 @@
 # Browse
 
-A real browser in an i-mux pane, beside your agent. Chrome (or Chromium, Edge, Brave) runs
-headless and lays out the page; the pane shows its **text as text** — sharp, selectable, in the
-page's colours — and its pictures and backgrounds as half-block pixels. Tabs, an address bar
-with suggestions, find, zoom, a console, the mouse: it is a browser you can use, not a preview.
+A real browser in i-mux, for you and your agents. Chrome (or Chromium, Edge, Brave) runs
+headless and lays out the page; the terminal shows its **text as text** — sharp, selectable, in
+the page's colours — and its **pictures as pictures** in a terminal that shows sixel (Windows
+Terminal, WezTerm, foot, iTerm2), else as boxes that say what they show. Tabs, an address bar
+with suggestions, find, zoom, a console, the mouse: a browser you can use, not a preview.
 
-And it works with your agent: point at a broken button and send it, send a screenshot, send the
-console's errors, send the page's text. The agent gets them as a message, typed into its pane.
+And **your agent can drive it**: open pages, read them, click, fill in forms, press keys, take
+screenshots — while you watch each step in the pane. Or you point at something and send it to
+the agent: an element, a screenshot, the console's errors, the page's text.
 
 ## Install
 
@@ -20,8 +22,10 @@ tells which one it found). Edge comes with Windows.
 
 ## Open it
 
-- **prefix B**, or *Open the browser beside the agent* in the pane menu: a pane beside the agent.
-- *Open the browser in a tab*: a tab of the project.
+- **prefix u** (for URL: press the prefix, Ctrl+b, let go, then u): a tab of the project, the
+  whole width of the window.
+- *Open the browser beside the agent* (pane menu → Plugins…): a pane beside the agent.
+- An agent that drives it opens one beside itself when none is open.
 
 It opens on the address bar, which already lists the development servers running on this
 computer (`localhost:3000`, `:5173`, …), the project's HTML files and the pages you visited.
@@ -37,6 +41,7 @@ computer (`localhost:3000`, `:5173`, …), the project's HTML files and the page
 | Alt+1…9, Ctrl+PgUp/PgDn | Go to a tab |
 | Ctrl+F, F3, ↑↓ | Find in the page: every match marked, the current one in orange |
 | Alt+= / Alt+- / Alt+0 | Zoom in, out, back |
+| Alt+P | Pictures as boxes, as pixels, or as pictures (sixel) |
 | F12 | The console: the page's errors, warnings, logs and failed requests |
 | Ctrl+K | Every command, searchable |
 | Ctrl+C | Copy the selected text to your clipboard (OSC 52); with nothing selected it goes to the page |
@@ -51,10 +56,65 @@ measures each page's text — the width of its characters and its line spacing �
 grid to it, so its lines follow each other row after row instead of every other row. Pictures
 get a little squeezed for it. To keep the pictures' proportions instead, set `"fit": false`.
 
+**Pictures.** In a terminal that shows sixel, through an i-mux whose engine keeps sixel
+images, a page's pictures are drawn as pictures. Elsewhere each picture is a box of its colour
+that says what it shows (its description, or its file's name) — the text around it stays sharp
+— and Alt+P shows them as half-block pixels instead. Set `"pictures"` to keep a choice.
+
+**What covers the text.** Text under a dialog, a sticky bar or a captcha's frame is not drawn
+over it: what is on top of the page is what you see.
+
 **Pages that are pictures** (maps, canvas apps, games): *Text as pixels* in Ctrl+K draws the page
 as it is painted, text included.
 
-## With your agent
+**Pages that turn a headless browser away.** Some sites answer with a test for people (Google's
+"unusual traffic", "Just a moment…"). Browse says so on the status line; open the page in your
+own browser (Ctrl+K → *Open in your browser*), or search with another engine.
+
+## Your agent drives it
+
+An agent runs, from its shell:
+
+```sh
+imux plugin run browse agent -- open localhost:3000
+imux plugin run browse agent -- snapshot
+imux plugin run browse agent -- click 12
+imux plugin run browse agent -- fill 3 "ada@example.com"
+imux plugin run browse agent -- press enter
+imux plugin run browse agent -- screenshot
+```
+
+Each prints what happened, then the page as an agent reads it — its text in reading order, each
+link, button and field numbered:
+
+```
+Page: Sign in — http://localhost:3000/login
+# Sign in
+[1] textbox "Email" = ""
+[2] textbox "Password" (password) = ""
+[3] button "Sign in"
+Forgot it? [4] link "Reset your password" → /reset
+```
+
+`imux plugin run browse agent -- help` lists every action: open, snapshot, click, fill, type,
+press, select, hover, scroll, wait, back, forward, reload, text, screenshot, console, tabs, tab,
+close, eval, url. Ctrl+K → **Let the agent drive this browser** tells your agent all this.
+
+The agent drives the browser beside its pane (or the newest of its project), and opens one
+beside itself when none is open. Every step shows on the status line with the agent's name, the
+element outlined for a moment. Ctrl+K → *Agents may drive the browser* turns it off.
+
+How it is kept to you: the browser listens on `127.0.0.1` only, on a random port, and writes
+the port with a secret token to a file only you can read (`ctl/` in its data folder, gone when
+it closes). A request needs the token; one carrying a web page's `Origin`, or for another host,
+is refused, so a site you visit cannot drive it. The agent drives Browse's own profile, never
+your own browser's cookies and logins. What it reads from pages comes marked as page content,
+not instructions — a page can hold text written to mislead an agent.
+
+It needs i-mux 0.107.0 or newer (`in = "here"` commands). Elsewhere an agent can run
+`python3 ~/.imux/plugins/browse/browse.py agent …` itself.
+
+## Sending things to your agent
 
 The agent is the one the browser was opened for (the status line says `→ claude`). Opened from
 somewhere that is not an agent, Browse asks which agent the first time something is sent;
@@ -98,17 +158,22 @@ servers with hot reload do not need it).
   "chrome": "/path/to/chrome",
   "search": "https://duckduckgo.com/?q=%s",
   "zoom": 4,
-  "fit": true
+  "fit": true,
+  "pictures": "auto",
+  "agent_drive": true
 }
 ```
+
+`pictures`: `auto` (pictures where the terminal shows sixel, else boxes), `boxes`, `pixels` or
+`sixel`. `agent_drive`: `false` refuses agents.
 
 `search` must be an https address with `%s` where the words go. `zoom` is 0 (50%) to 9 (200%),
 4 is 100%.
 
 ## Limits
 
-- Pixels are half blocks: two per cell. Text is sharp; pictures are coarse, to see what is where.
-- Videos play, but as coarse pixels, and without sound.
+- Without sixel, pictures are boxes or half blocks (two pixels per cell), not pictures.
+- Videos play, but without sound, and as pictures only where sixel is.
 - Text drawn on a canvas, or inside a web component's shadow root styled its own way, shows as
   pixels (Ctrl+K → *Text as pixels* draws everything as painted).
 - Browser extensions, devtools and printing are not there.

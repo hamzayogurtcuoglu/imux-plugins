@@ -161,6 +161,7 @@ class Connection:
         self.on_event = on_event
         self.next_id = 0
         self.lock = threading.Lock()
+        self.send_lock = threading.Lock()  # one message at a time, from any thread
         self.waiting: Dict[int, "queue.Queue"] = {}
         self.closed: Optional[Exception] = None
         self.reader = threading.Thread(target=self._read, name="cdp", daemon=True)
@@ -211,7 +212,8 @@ class Connection:
         if session:
             msg["sessionId"] = session
         try:
-            self.t.send(json.dumps(msg))
+            with self.send_lock:
+                self.t.send(json.dumps(msg))
         except OSError as e:
             with self.lock:
                 self.waiting.pop(mid, None)

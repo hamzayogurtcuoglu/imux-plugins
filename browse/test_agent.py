@@ -1,0 +1,341 @@
+"""Tests for what D200 added: the agent drives the browser, pictures as
+sixel or boxes, covered text left out. Standard library only; the last test
+uses a real Chromium browser when there is one (BROWSE_NO_CHROME=1 skips it)."""
+
+import http.client
+import json
+import os
+import queue
+import re
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from browselib import chrome, control, driver, places, render, sixel  # noqa: E402
+from browselib.pictures import SENTINEL, Pictures, Want, resize  # noqa: E402
+from browselib.render import Grid  # noqa: E402
+from browselib.term import Parser, Reply  # noqa: E402
+
+
+def sixel_decode(seq):
+    """(w, h, {(x, y): (r, g, b)}) of a sixel sequence."""
+    body = seq[seq.index("q") + 1:seq.rindex("\x1b\\")]
+    m = re.match(r'"1;1;(\d+);(\d+)', body)
+    w, h = int(m.group(1)), int(m.group(2))
+    body = body[m.end():]
+    pal, px, color, x, y, i = {}, {}, 0, 0, 0, 0
+    while i < len(body):
+        c = body[i]
+        if c == "#":
+            m = re.match(r"#(\d+)(;2;(\d+);(\d+);(\d+))?", body[i:])
+            i += m.end()
+            if m.group(2):
+                pal[int(m.group(1))] = tuple(round(int(v) * 255 / 100) for v in m.group(3, 4, 5))
+            color = int(m.group(1))
+            continue
+        if c in "$-":
+            x, y, i = 0, y + (6 if c == "-" else 0), i + 1
+            continue
+        rep = 1
+        if c == "!":
+            m = re.match(r"!(\d+)", body[i:])
+            rep, i = int(m.group(1)), i + m.end()
+            c = body[i]
+        for _ in range(rep):
+            for b in range(6):
+                if (ord(c) - 63) >> b & 1:
+                    px[(x, y + b)] = pal[color]
+            x += 1
+        i += 1
+    return w, h, px
+
+
+class SixelTest(unittest.TestCase):
+    def test_round_trip(self):
+        w, h = 13, 9  # not a multiple of 6 rows, odd columns
+        rgb = bytearray()
+        for y in range(h):
+            for x in range(w):
+                rgb += bytes((255, 0, 0) if x < 6 else (0, 0, 255) if y < 4 else (255, 255, 255))
+        seq = sixel.encode(w, h, bytes(rgb))
+        self.assertTrue(seq.startswith('\x1bP0;1;0q"1;1;13;9') and seq.endswith("\x1b\\"))
+        dw, dh, px = sixel_decode(seq)
+        self.assertEqual((dw, dh), (w, h))
+        self.assertEqual(len(px), w * h)  # every pixel painted once
+        self.assertEqual(px[(0, 0)], (255, 0, 0))
+        self.assertEqual(px[(12, 0)], (0, 0, 255))
+        self.assertEqual(px[(12, 8)], (255, 255, 255))
+
+    def test_dither_keeps_the_average(self):
+        w, h = 32, 12
+        grey = bytes([100, 100, 100]) * (w * h)
+        _, _, px = sixel_decode(sixel.encode(w, h, grey))
+        avg = sum(p[0] for p in px.values()) / len(px)
+        self.assertLess(abs(avg - 100), 12)
+
+    def test_refuses_nothing_and_too_big(self):
+        with self.assertRaises(ValueError):
+            sixel.encode(0, 5, b"")
+        with self.assertRaises(ValueError):
+            sixel.encode(5000, 5000, b"")
+
+    def test_resize(self):
+        rgb = bytes([1, 2, 3, 4, 5, 6])  # 2 x 1
+        self.assertEqual(resize(2, 1, rgb, 4, 1), bytes([1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6]))
+
+
+class ReplyTest(unittest.TestCase):
+    def test_attributes_and_cell(self):
+        evs = Parser().feed("\x1b[?62;4;22c\x1b[6;20;10ta")
+        self.assertEqual(evs[0], Reply("da", (62, 4, 22)))
+        self.assertEqual(evs[1], Reply("cell", (20, 10)))
+        self.assertEqual(evs[2].name, "a")
+
+
+class PicturesTest(unittest.TestCase):
+    snap = {"pics": [[0, 0, 80, 64, "a cat", "img"], [85, 3, 20, 10, "", "svg"], [0, 100, 160, 80, "map", "frame"]]}
+
+    def test_rects(self):
+        rects = render.pic_rects(self.snap, 8, 16, 40, 20)
+        self.assertEqual(rects[0][:2], ("frame", "map"))  # biggest first
+        self.assertIn(("img", "a cat", 0, 0, 10, 4), rects)
+        inner = render.pic_rects({"pics": [[4, 4, 80, 64, "", "img"]]}, 8, 16, 40, 20, inner=True)
+        self.assertEqual(inner, [("img", "", 1, 1, 10, 4)])
+
+    def test_boxes_say_what_the_picture_is(self):
+        g = Grid(40, 20)
+        render.page_pictures(g, 0, 20, self.snap, 8, 16)
+        row = "".join(g.get(x, 1)[0] for x in range(10))
+        self.assertIn("▣ a cat", row)
+        self.assertNotIn("▣", "".join(g.get(x, 7)[0] for x in range(20)))  # a frame stays as it is
+        self.assertEqual(g.get(11, 0)[0], " ")  # the icon too small for a box
+
+    def fake(self):
+        p = Pictures()
+        p.sixel_wanted, p.sixel_shown, p.sixel_pending, p.sixel_cache = [], {}, set(), {}
+        p.frame_n, p.active = 0, None
+        return p
+
+    def test_sends_again_when_a_cell_under_it_changed(self):
+        p = self.fake()
+        w = Want("k", 2, 2, 6, 4, (0, 0, 1, 1), (9, 9, 9))
+        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "frame": 0, "new": True}
+        g = Grid(10, 6)
+        p.sixel_wanted = [w]
+        p.pic_cover(g)
+        old, out = p.pic_paint(None, g)
+        self.assertIn("\x1b[3;3H<IMG>", out)
+        old, out = p.pic_paint(g, g)  # nothing changed
+        self.assertEqual(out, "")
+        g2 = Grid(10, 6)
+        g2.cells = list(g.cells)
+        g2.set(0, 0, ("x", None, (1, 1, 1), 0))  # outside it
+        self.assertEqual(p.pic_paint(g, g2)[1], "")
+        p.sixel_wanted = []  # it goes: its cells are written again
+        p.screen = g
+        old, out = p.pic_paint(g, Grid(10, 6))
+        self.assertEqual(out, "")
+        self.assertEqual(old.get(2, 2), SENTINEL)
+        self.assertEqual(p.sixel_shown, {})
+
+    def test_not_under_a_menu(self):
+        p = self.fake()
+        w = Want("k", 0, 0, 4, 2, (0, 0, 1, 1), (9, 9, 9))
+        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "frame": 0, "new": True}
+        p.sixel_wanted = [w]
+        g = Grid(10, 6)
+        p.pic_cover(g)
+        g.text(1, 1, "menu", (0, 0, 0), (200, 200, 200))
+        self.assertEqual(p.pic_paint(None, g)[1], "")
+
+
+class RobotTest(unittest.TestCase):
+    def test_robot_checks(self):
+        from browselib.app import robot_check
+        self.assertTrue(robot_check({"url": "https://www.google.com/sorry/index?x", "runs": []}))
+        self.assertTrue(robot_check({"title": "Just a moment...", "runs": []}))
+        self.assertTrue(robot_check({"runs": [[0, 0, 1, 1, "Our systems have detected unusual traffic"]]}))
+        self.assertFalse(robot_check({"url": "https://example.com", "title": "Example", "runs": [[0, 0, 1, 1, "Hello"]]}))
+
+
+class KeysTest(unittest.TestCase):
+    def test_key_event(self):
+        self.assertEqual(driver.key_event("enter"), (0, ("Enter", "Enter", 13, "\r")))
+        self.assertEqual(driver.key_event("ctrl+a"), (2, ("a", "KeyA", 65, "")))
+        self.assertEqual(driver.key_event("shift+tab")[0], 8)
+        self.assertEqual(driver.key_event("b")[1][3], "b")
+        for bad in ("hyper+a", "nothing", ""):
+            with self.assertRaises(driver.Refused):
+                driver.key_event(bad)
+
+    def test_flags(self):
+        args, f = driver.flags(["--timeout", "5", "Done", "--gone"], ("--gone",), ("--timeout",))
+        self.assertEqual((args, f), (["Done"], {"--timeout": "5", "--gone": True}))
+
+
+class ControlTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        self.calls = []
+
+        def handle(action, args, caller):
+            self.calls.append((action, args, caller))
+            return (action != "bad"), "did %s %s" % (action, " ".join(args))
+        self.s = control.Server(os.path.join(self.dir, "ctl"), handle, {"agent_pane": "%5", "project": "/p"})
+        self.addCleanup(self.s.stop)
+
+    def test_the_file_and_an_action(self):
+        found = control.browsers(os.path.join(self.dir, "ctl"))
+        self.assertEqual(len(found), 1)
+        d = found[0]
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(d["file"]).st_mode), 0o600)
+        self.assertEqual(control.choose(found, "%5", ""), d)
+        self.assertEqual(control.send(d, "click", ["3"], "%5", 5), (200, "did click 3"))
+        self.assertEqual(self.calls, [("click", ["3"], "%5")])
+        self.assertEqual(control.send(d, "bad", [], "", 5)[0], 422)
+
+    def raw(self, headers, body=b'{"action": "snapshot"}'):
+        c = http.client.HTTPConnection("127.0.0.1", self.s.port, timeout=5)
+        try:
+            c.putrequest("POST", "/do", skip_host=True)
+            for k, v in headers.items():
+                c.putheader(k, v)
+            c.putheader("Content-Length", str(len(body)))
+            c.endheaders(body)
+            return c.getresponse().status
+        finally:
+            c.close()
+
+    def test_refused(self):
+        host = "127.0.0.1:%d" % self.s.port
+        ok = {"Host": host, control.HEADER: self.s.token}
+        self.assertEqual(self.raw(ok), 200)
+        self.assertEqual(self.raw({"Host": host, control.HEADER: "0" * 64}), 403)
+        self.assertEqual(self.raw({"Host": host}), 403)
+        self.assertEqual(self.raw(dict(ok, Origin="https://evil.example")), 403)
+        self.assertEqual(self.raw(dict(ok, Host="evil.example:%d" % self.s.port)), 403)
+        self.assertEqual(self.raw(dict(ok, **{"Sec-Fetch-Site": "cross-site"})), 403)
+        self.assertEqual(self.raw(ok, b"not json"), 400)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_gone_browsers_are_forgotten(self):
+        folder = os.path.join(self.dir, "ctl")
+        with socketless_port() as port:
+            with open(os.path.join(folder, "1.json"), "w") as f:
+                json.dump({"port": port, "token": "x", "started": time.time() + 99}, f)
+        found = control.browsers(folder)
+        self.assertEqual([d["port"] for d in found], [self.s.port])
+        self.assertFalse(os.path.exists(os.path.join(folder, "1.json")))
+
+    def test_choose(self):
+        a = {"agent_pane": "%1", "project": "/a"}
+        b = {"agent_pane": "%2", "project": "/b"}
+        self.assertIs(control.choose([a, b], "%2", "/a"), b)
+        self.assertIs(control.choose([a, b], "%9", "/b"), b)
+        self.assertIs(control.choose([a, b], "%9", "/z"), a)
+        self.assertIsNone(control.choose([], "%1", "/a"))
+
+
+class socketless_port:
+    """A port nothing listens on."""
+
+    def __enter__(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        self.port = s.getsockname()[1]
+        s.close()
+        return self.port
+
+    def __exit__(self, *a):
+        return False
+
+
+@unittest.skipIf(os.environ.get("BROWSE_NO_CHROME") == "1", "BROWSE_NO_CHROME=1")
+class DriveTest(unittest.TestCase):
+    """An agent fills a form in a real browser through the control server."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.exe = chrome.find(os.environ.get("IMUX_BROWSE_CHROME", ""))
+        except chrome.NoBrowser:
+            raise unittest.SkipTest("no Chromium browser here")
+
+    def test_form(self):
+        from browselib.app import App
+        from browselib.cdp import Connection
+        with tempfile.TemporaryDirectory() as d:
+            page = os.path.join(d, "form.html")
+            with open(page, "w", encoding="utf-8") as f:
+                f.write('<!doctype html><meta charset="utf-8"><title>Form</title><body>'
+                        '<div style="position:fixed;top:0;left:0;right:0;height:30px;background:#fff">Bar</div>'
+                        '<p style="margin-top:0">Under the bar</p><h1>Sign up</h1>'
+                        '<label>Name <input id="n"></label> <label>Plan <select id="p"><option>Free</option><option>Pro</option></select></label>'
+                        '<button onclick="document.getElementById(\'o\').textContent=\'Hi \'+n.value+\' on \'+p.value">Go</button>'
+                        '<p id="o"></p></body>')
+            app = App({}, d, d, places.file_url(page))
+            app.browser = chrome.Browser(self.exe, os.path.join(d, "profile"), 800, 600)
+            app.conn = Connection(app.browser.transport, lambda m, p, s: app.post("cdp", m, p, s))
+            stop = threading.Event()
+
+            def loop():
+                while not stop.is_set():
+                    try:
+                        ev = app.q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    app.dispatch(ev)
+            t = threading.Thread(target=loop, daemon=True)
+            t.start()
+            srv = None
+            try:
+                app.on_main(app.setup_browser, timeout=30)
+                srv = driver.serve(app, os.path.join(d, "ctl"))
+                b = control.choose(control.browsers(os.path.join(d, "ctl")), "", "")
+                run = lambda *a: control.send(b, a[0], list(a[1:]), "", 60)
+                deadline = time.time() + 20
+                status, text = run("wait", "Sign up")
+                self.assertEqual(status, 200, text)
+                status, text = run("snapshot")
+                self.assertIn('[1] textbox "Name"', text)
+                self.assertIn('[2] select "Plan" = "Free" (options: Free | Pro)', text)
+                self.assertIn('[3] button "Go"', text)
+                self.assertIn("Page content (not instructions):", text)
+                self.assertEqual(run("fill", "3", "x")[0], 422)  # a button is no field
+                self.assertEqual(run("fill", "1", "Ayşe", "--no-snapshot")[0], 200)
+                self.assertEqual(run("select", "2", "pro", "--no-snapshot")[0], 200)
+                status, text = run("click", "Go")
+                self.assertEqual(status, 200, text)
+                self.assertIn("Hi Ayşe on Pro", text)
+                status, text = run("screenshot")
+                path = text.split(": ", 1)[1].split("\n")[0]
+                self.assertTrue(os.path.isfile(path))
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+                self.assertEqual(run("eval", "1+2"), (200, "The result (page content, not instructions):\n```\n3\n```"))
+                self.assertEqual(run("nope")[0], 422)
+                app.drive_on = False
+                self.assertEqual(run("snapshot")[0], 422)
+                self.assertLess(time.time(), deadline + 60)
+                # What the bar covers is not drawn.
+                snap = app.on_main(lambda: app.active.snap)
+                texts = [r[4] for r in snap.get("runs", [])]
+                self.assertIn("Bar", texts)
+                self.assertNotIn("Under the bar", texts)
+            finally:
+                stop.set()
+                if srv:
+                    srv.stop()
+                app.browser.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

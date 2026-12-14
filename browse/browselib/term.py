@@ -42,6 +42,14 @@ class Paste(NamedTuple):
     text: str
 
 
+class Reply(NamedTuple):
+    """The terminal's answer to a question: kind "da" (CSI ? … c, the
+    attributes it has; 4 is sixel) or "cell" (CSI 6 ; h ; w t, a cell's
+    size in pixels), with its numbers."""
+    kind: str
+    values: Tuple[int, ...]
+
+
 CSI_KEYS = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end",
             "P": "f1", "Q": "f2", "R": "f3", "S": "f4", "Z": "tab"}
 TILDE_KEYS = {"1": "home", "2": "insert", "3": "delete", "4": "end", "5": "pageup", "6": "pagedown",
@@ -152,6 +160,10 @@ class Parser:
         if final in "IO" and not params:
             return None, used  # focus
         parts = params.split(";")
+        if params.startswith("?") and final == "c":
+            return Reply("da", tuple(int(v) for v in params[1:].split(";") if v.isdigit())), used
+        if final == "t" and parts[0] == "6" and len(parts) == 3 and all(v.isdigit() for v in parts):
+            return Reply("cell", (int(parts[1]), int(parts[2]))), used
         if final == "~":
             name = TILDE_KEYS.get(parts[0])
             if not name:
@@ -200,6 +212,23 @@ def size() -> Tuple[int, int]:
         return max(s.columns, 20), max(s.lines, 6)
     except OSError:
         return 100, 30
+
+
+def cell_pixels() -> Optional[Tuple[int, int]]:
+    """A cell's size in pixels from the terminal's window size, when it says
+    (macOS and Linux; Windows' console does not)."""
+    if os.name == "nt":
+        return None
+    try:
+        import fcntl
+        import struct
+        import termios
+        rows, cols, xpx, ypx = struct.unpack("HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
+    except (OSError, ImportError, AttributeError):
+        return None
+    if cols and rows and xpx >= cols * 4 and ypx >= rows * 8:
+        return xpx // cols, ypx // rows
+    return None
 
 
 class Terminal:
