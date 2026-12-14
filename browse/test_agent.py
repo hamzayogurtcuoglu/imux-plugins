@@ -1,14 +1,18 @@
-"""Tests for what D200 added: the agent drives the browser, pictures as
-sixel or boxes, covered text left out. Standard library only; the last test
-uses a real Chromium browser when there is one (BROWSE_NO_CHROME=1 skips it)."""
+"""Tests for D200 and D204 without a browser: the agent's control server,
+keys, Termium's install checks, the launcher and the pipe Browse shares with
+Termium's server. Standard library only, synthetic data only: no download,
+no engine of the owner's, no real Termium."""
 
+import hashlib
 import http.client
+import io
 import json
 import os
-import queue
-import re
+import select
+import shutil
 import stat
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -20,471 +24,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.pop("TMUX", None)
 os.environ.pop("TMUX_PANE", None)
 
-from browselib import chrome, control, driver, places, png, render, sixel, term  # noqa: E402
-from browselib.pictures import REFRESH, SENTINEL, Job, Pictures, Want, cut, resize, sig_differs, sixel_rects  # noqa: E402
-from browselib.render import Grid  # noqa: E402
-from browselib.term import Parser, Reply  # noqa: E402
+from browselib import chrome, control, driver, engine, launcher, mux, termium  # noqa: E402
+from browselib.cdp import Closed  # noqa: E402
 
-
-def sixel_decode(seq):
-    """(w, h, {(x, y): (r, g, b)}) of a sixel sequence."""
-    body = seq[seq.index("q") + 1:seq.rindex("\x1b\\")]
-    m = re.match(r'"1;1;(\d+);(\d+)', body)
-    w, h = int(m.group(1)), int(m.group(2))
-    body = body[m.end():]
-    pal, px, color, x, y, i = {}, {}, 0, 0, 0, 0
-    while i < len(body):
-        c = body[i]
-        if c == "#":
-            m = re.match(r"#(\d+)(;2;(\d+);(\d+);(\d+))?", body[i:])
-            i += m.end()
-            if m.group(2):
-                pal[int(m.group(1))] = tuple(round(int(v) * 255 / 100) for v in m.group(3, 4, 5))
-            color = int(m.group(1))
-            continue
-        if c in "$-":
-            x, y, i = 0, y + (6 if c == "-" else 0), i + 1
-            continue
-        rep = 1
-        if c == "!":
-            m = re.match(r"!(\d+)", body[i:])
-            rep, i = int(m.group(1)), i + m.end()
-            c = body[i]
-        for _ in range(rep):
-            for b in range(6):
-                if (ord(c) - 63) >> b & 1:
-                    px[(x, y + b)] = pal[color]
-            x += 1
-        i += 1
-    return w, h, px
-
-
-class SixelTest(unittest.TestCase):
-    def test_round_trip(self):
-        w, h = 13, 9  # not a multiple of 6 rows, odd columns
-        rgb = bytearray()
-        for y in range(h):
-            for x in range(w):
-                rgb += bytes((255, 0, 0) if x < 6 else (0, 0, 255) if y < 4 else (255, 255, 255))
-        seq = sixel.encode(w, h, bytes(rgb))
-        self.assertTrue(seq.startswith('\x1bP0;1;0q"1;1;13;9') and seq.endswith("\x1b\\"))
-        dw, dh, px = sixel_decode(seq)
-        self.assertEqual((dw, dh), (w, h))
-        self.assertEqual(len(px), w * h)  # every pixel painted once
-        self.assertEqual(px[(0, 0)], (255, 0, 0))
-        self.assertEqual(px[(12, 0)], (0, 0, 255))
-        self.assertEqual(px[(12, 8)], (255, 255, 255))
-
-    def test_dither_keeps_the_average(self):
-        w, h = 32, 12
-        grey = bytes([100, 100, 100]) * (w * h)
-        _, _, px = sixel_decode(sixel.encode(w, h, grey, fixed=True))
-        avg = sum(p[0] for p in px.values()) / len(px)
-        self.assertLess(abs(avg - 100), 12)
-        _, _, px = sixel_decode(sixel.encode(w, h, grey))  # its own palette: the colour itself
-        self.assertEqual(set(px.values()), {(99, 99, 99)})  # 100 on sixel's 0..100 scale, and back
-
-    def test_own_palette_is_closer(self):
-        """A photo-like picture: its own palette is closer to it than the
-        fixed cube, and quick."""
-        import random
-        rnd = random.Random(1)
-        w, h = 120, 90
-        rgb = bytearray()
-        for y in range(h):
-            for x in range(w):
-                rgb += bytes((min(255, max(0, 2 * x + rnd.randint(-6, 6))), 255 * y // h, (x + 2 * y) % 256))
-        rgb = bytes(rgb)
-
-        def error(seq):
-            _, _, px = sixel_decode(seq)
-            return sum(abs(px[(x, y)][c] - rgb[(y * w + x) * 3 + c]) for y in range(h) for x in range(w) for c in range(3)) / (w * h * 3)
-        t = time.time()
-        own = sixel.encode(w, h, rgb)
-        took = time.time() - t
-        fixed = sixel.encode(w, h, rgb, fixed=True)
-        self.assertLess(error(own), error(fixed) * 0.5)
-        self.assertLess(took, 1.0)
-        self.assertLessEqual(len(re.findall(r"#\d+;2;", own)), sixel.COLOURS)  # colours defined
-
-    def test_refuses_nothing_and_too_big(self):
-        with self.assertRaises(ValueError):
-            sixel.encode(0, 5, b"")
-        with self.assertRaises(ValueError):
-            sixel.encode(5000, 5000, b"")
-
-    def test_resize(self):
-        rgb = bytes([1, 2, 3, 4, 5, 6])  # 2 x 1
-        self.assertEqual(resize(2, 1, rgb, 4, 1), bytes([1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6]))
-
-
-class ReplyTest(unittest.TestCase):
-    def test_attributes_and_cell(self):
-        evs = Parser().feed("\x1b[?62;4;22c\x1b[6;20;10ta")
-        self.assertEqual(evs[0], Reply("da", (62, 4, 22)))
-        self.assertEqual(evs[1], Reply("cell", (20, 10)))
-        self.assertEqual(evs[2].name, "a")
-
-
-class EngineTest(unittest.TestCase):
-    """Whether pictures are sixel is the engine's word (it answers a pane's
-    DA1 for itself), asked with a format; a fake engine stands in."""
-
-    def test_parse(self):
-        self.assertEqual(term.parse_engine("1|256,RGB,sixel,title|9|18\n"), term.EngineView(True, (9, 18)))
-        self.assertEqual(term.parse_engine("1|256,RGB|9|18"), term.EngineView(False, (9, 18)))   # no sixel in the terminal
-        self.assertEqual(term.parse_engine("0|sixel|9|18"), term.EngineView(False, (9, 18)))     # Windows' engine
-        self.assertEqual(term.parse_engine("1|sixel|0|0"), term.EngineView(False, None))         # no cell size
-        self.assertIsNone(term.parse_engine("usage: …"))
-        self.assertIsNone(term.parse_engine("1|sixel|x|y"))
-
-    def fake_engine(self, d, answer, code=0):
-        if os.name == "nt":
-            self.skipTest("a shell script engine")
-        exe = os.path.join(d, "imux-core")
-        log = os.path.join(d, "argv")
-        with open(exe, "w") as f:
-            f.write("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %s\nprintf '%%s\\n' '%s'\nexit %d\n" % (log, answer, code))
-        os.chmod(exe, 0o700)
-        return {"TMUX": "/tmp/x,1,0", "TMUX_PANE": "%7", "IMUX_BIN": os.path.join(d, "imux"), "PATH": ""}, log
-
-    def test_ask(self):
-        with tempfile.TemporaryDirectory() as d:
-            env, log = self.fake_engine(d, "1|sixel,RGB|10|20")
-            self.assertEqual(term.engine_bin(env), os.path.join(d, "imux-core"))
-            self.assertEqual(term.ask_engine(env), term.EngineView(True, (10, 20)))
-            with open(log) as f:
-                self.assertEqual(f.read().split("\n")[:4], ["display-message", "-p", "-t", "%7"])
-            self.assertIsNone(term.ask_engine({k: v for k, v in env.items() if k != "TMUX"}))  # not in an engine
-        with tempfile.TemporaryDirectory() as d:
-            env, _ = self.fake_engine(d, "no server", 1)
-            self.assertIsNone(term.ask_engine(env))
-
-    def test_engine_decides(self):
-        p = Pictures()
-        p.sixel_ok, p.cell_px, p.sixel_cache, p.dirty, p.in_engine = False, None, {"k": 1}, False, False
-        with unittest.mock.patch.object(term, "cell_pixels", lambda: None):  # Windows: no pixels from the pane
-            p._engine_said(term.EngineView(True, (9, 18)))
-        self.assertTrue(p.sixel_ok and p.in_engine and p.dirty)
-        self.assertEqual((p.cell_px, p.sixel_cache), ((9, 18), {}))
-        p.pic_reply(Reply("da", (62, 22)))  # the engine's own DA1 says nothing of the terminal
-        self.assertTrue(p.sixel_ok)
-        p._engine_said(term.EngineView(False, (9, 18)))  # a terminal without sixel attached
-        self.assertFalse(p.sixel_ok)
-
-
-class ProfileTest(unittest.TestCase):
-    """A second browser window gets a profile of its own: Chrome refuses two
-    browsers on one profile, and the second used to stop at once."""
-
-    def test_pick(self):
-        with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(chrome.pick_profile(d, set()), os.path.join(d, "profile"))
-            self.assertEqual(chrome.pick_profile(d, {"profile"}), os.path.join(d, "profile-2"))
-            self.assertEqual(chrome.pick_profile(d, {"profile", "profile-2"}), os.path.join(d, "profile-3"))
-            with self.assertRaises(chrome.NoBrowser):
-                chrome.pick_profile(d, {"profile"} | {"profile-%d" % i for i in range(2, chrome.PROFILES + 1)})
-
-    @unittest.skipIf(os.name == "nt", "Chrome's lock is a link on macOS and Linux")
-    def test_lock(self):
-        import socket
-        with tempfile.TemporaryDirectory() as d:
-            prof = os.path.join(d, "profile")
-            os.makedirs(prof)
-            lock = os.path.join(prof, "SingletonLock")
-            os.symlink("%s-%d" % (socket.gethostname(), os.getpid()), lock)  # held by a live process
-            self.assertTrue(chrome.profile_locked(prof))
-            self.assertEqual(chrome.pick_profile(d, set()), os.path.join(d, "profile-2"))
-            os.remove(lock)
-            os.symlink("%s-%d" % (socket.gethostname(), 2 ** 22 + 12345), lock)  # left by a gone one
-            self.assertFalse(chrome.profile_locked(prof))
-            os.remove(lock)
-            os.symlink("elsewhere-%d" % os.getpid(), lock)  # another computer's (a shared home)
-            self.assertFalse(chrome.profile_locked(prof))
-
-
-class PicturesTest(unittest.TestCase):
-    snap = {"pics": [[0, 0, 120, 64, "a cat", "img"], [85, 3, 20, 10, "", "svg"], [0, 100, 160, 80, "map", "frame"]]}
-
-    def test_rects(self):
-        rects = render.pic_rects(self.snap, 8, 16, 40, 20)
-        self.assertEqual(rects[0][:2], ("frame", "map"))  # biggest first
-        self.assertIn(("img", "a cat", 0, 0, 15, 4), rects)
-
-    def test_an_image_takes_its_edges(self):
-        """The cells a picture's edges cross go to its image (sharp, not half
-        blocks of it), where no text is drawn there; a sliver stays."""
-        pic = {"pics": [[4, 4, 80, 40, "", "img"]]}  # cells of 8 x 16: inside 1..10 x 1..2
-        got = sixel_rects(pic, 8, 16, 40, 20)
-        self.assertEqual((len(got), got[0][0], got[0][-1]), (1, (0, 0, 11, 3), (1, 1, 10, 2)))
-        caption = lambda c, r: r == 2 and c < 8  # text on the bottom edge's row
-        self.assertEqual(sixel_rects(pic, 8, 16, 40, 20, caption)[0][0], (0, 0, 11, 2))
-        over = lambda c, r: r == 1 and 2 <= c < 9  # text inside the picture is covered
-        self.assertEqual(sixel_rects(pic, 8, 16, 40, 20, over)[0][0], (0, 0, 11, 3))
-        beside = lambda c, r: r == 1 and c >= 11  # a label right after it: the edge is still its
-        self.assertEqual(sixel_rects(pic, 8, 16, 40, 20, beside)[0][0], (0, 0, 11, 3))
-        on_edge = lambda c, r: r == 1 and c >= 10  # the label starts in the edge's cell
-        self.assertEqual(sixel_rects(pic, 8, 16, 40, 20, on_edge)[0][0], (0, 0, 10, 3))
-        sliver = {"pics": [[7.5, 0, 80.5, 32, "", "img"]]}  # half a pixel into column 0, into 10
-        self.assertEqual(sixel_rects(sliver, 8, 16, 40, 20)[0][0], (1, 0, 11, 2))
-        self.assertEqual(sixel_rects({"pics": [[0, 0, 16, 16, "", "img"]]}, 8, 16, 40, 20), [[(0, 0, 2, 1)]])
-        out = {"pics": [[-6, -6, 30, 30, "", "img"]]}  # partly out of the view: its cells in it
-        self.assertEqual(sixel_rects(out, 8, 16, 40, 20)[0][0], (0, 0, 3, 2))
-
-    def test_edges_give_way_to_another_picture(self):
-        p = self.fake()
-        p.pictures, p.sixel_ok = "sixel", True
-        snap = {"pics": [[0, 0, 84, 48, "", "img"], [86, 0, 30, 32, "", "img"]]}
-        g = Grid(40, 10)
-        p.pic_place(g, 0, 10, snap, 8, 16, "u")
-        got = [(w.c0, w.r0, w.c1, w.r1) for w in p.sixel_wanted]
-        self.assertEqual(got, [(0, 0, 11, 3), (11, 0, 15, 2)])  # the small one's left edge was taken
-
-    def test_drawn_text_keeps_its_cells(self):
-        """The text as drawn decides (a run pushed right, a centred label):
-        an image's edge does not take a cell with a letter in it."""
-        p = self.fake()
-        p.pictures, p.sixel_ok = "sixel", True
-        snap = {"pics": [[4, 4, 80, 40, "", "img"]]}
-        g = Grid(40, 10)
-        render.page_cells(g, 1, 9, [((250, 250, 250), (10, 10, 10))] * (40 * 9))  # half blocks: pixels, not text
-        g.text(10, 1 + 1, "Label", (0, 0, 0), None)  # in the right edge's cell, on row 1 of the view
-        p.pic_place(g, 1, 9, snap, 8, 16, "u")
-        self.assertEqual([(w.c0, w.r0, w.c1, w.r1) for w in p.sixel_wanted], [(0, 1, 10, 4)])
-
-    def test_shown_again_draws_the_images_again(self):
-        """Focus in (the pane shown again): the engine may have freed the
-        images (20 for all its panes), so everything is drawn again."""
-        p = self.fake()
-        p.screen, p.sixel_shown = Grid(4, 2), {"k": None}
-        p.pic_reply(Reply("focus", (0,)))
-        self.assertFalse(p.dirty)
-        p.pic_reply(Reply("focus", (1,)))
-        self.assertEqual((p.screen, p.sixel_shown, p.dirty), (None, {}, True))
-        self.assertEqual(Parser().feed("\x1b[I\x1b[O"), [Reply("focus", (1,)), Reply("focus", (0,))])
-
-    def test_boxes_say_what_the_picture_is(self):
-        g = Grid(40, 20)
-        render.page_pictures(g, 0, 20, self.snap, 8, 16)
-        row = "".join(g.get(x, 1)[0] for x in range(15))
-        self.assertIn("▣ a cat", row)
-        self.assertNotIn("▣", "".join(g.get(x, 7)[0] for x in range(20)))  # a frame stays as it is
-        self.assertEqual(g.get(16, 0)[0], " ")  # the icon too small for a box
-        small = Grid(40, 20)
-        render.page_pictures(small, 0, 20, {"pics": [[0, 0, 80, 48, "logo", "img"]]}, 8, 16)
-        self.assertEqual(small.get(1, 1)[0], " ")  # a logo stays pixels: no box hides it
-
-    def fake(self):
-        p = Pictures()
-        p.sixel_wanted, p.sixel_shown, p.sixel_pending, p.sixel_cache = [], {}, set(), {}
-        p.active, p.in_engine, p.cell_px, p.dirty = None, False, (10, 20), False
-        return p
-
-    def test_sends_again_when_a_cell_under_it_changed(self):
-        p = self.fake()
-        w = Want("k", 2, 2, 6, 4, (0, 0, 1, 1), (9, 9, 9))
-        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "sig": None, "new": True}
-        g = Grid(10, 6)
-        p.sixel_wanted = [w]
-        p.pic_cover(g)
-        old, out = p.pic_paint(None, g)
-        self.assertIn("\x1b[3;3H<IMG>", out)
-        old, out = p.pic_paint(g, g)  # nothing changed
-        self.assertEqual(out, "")
-        g2 = Grid(10, 6)
-        g2.cells = list(g.cells)
-        g2.set(0, 0, ("x", None, (1, 1, 1), 0))  # outside it
-        self.assertEqual(p.pic_paint(g, g2)[1], "")
-        p.sixel_wanted = []  # it goes: its cells are written again
-        p.screen = g
-        old, out = p.pic_paint(g, Grid(10, 6))
-        self.assertEqual(out, "")
-        self.assertEqual(old.get(2, 2), SENTINEL)
-        self.assertEqual(p.sixel_shown, {})
-
-    def test_noise_does_not_send_an_image_again(self):
-        """The screencast's frames differ a little (a colour one off): the
-        cells under a shown image stay, so it is not removed and sent again."""
-        p = self.fake()
-        p.pictures, p.sixel_ok = "sixel", True
-        snap = {"pics": [[8, 16, 32, 32, "", "img"]]}
-
-        def page(c):
-            g = Grid(10, 6)
-            g.fill(0, 0, 10, 6, c)
-            p.pic_place(g, 0, 6, snap, 8, 16, "u")
-            p.pic_cover(g)
-            return g
-
-        g = page((200, 200, 200))
-        p.sixel_cache[p.sixel_wanted[0].key] = {"seq": "<IMG>", "at": time.time(), "sig": p.sixel_wanted[0].sig, "new": True}
-        self.assertIn("<IMG>", p.pic_paint(None, g)[1])
-        g2 = page((201, 200, 199))
-        self.assertEqual(p.pic_paint(g, g2)[1], "")
-        self.assertEqual(g2.get(1, 1), g.get(1, 1))
-        g3 = page((20, 20, 20))  # the picture's place changed: its cells do too
-        self.assertIn("<IMG>", p.pic_paint(g2, g3)[1])
-
-    def test_not_under_a_menu(self):
-        p = self.fake()
-        w = Want("k", 0, 0, 4, 2, (0, 0, 1, 1), (9, 9, 9))
-        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "sig": None, "new": True}
-        p.sixel_wanted = [w]
-        g = Grid(10, 6)
-        p.pic_cover(g)
-        g.text(1, 1, "menu", (0, 0, 0), (200, 200, 200))
-        self.assertEqual(p.pic_paint(None, g)[1], "")
-
-    def test_never_down_to_the_last_line(self):
-        """An image that reaches the screen's last line makes the engine scroll
-        the whole pane (tmux's screen_write_sixelimage): it is not sent."""
-        p = self.fake()
-        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "sig": None, "new": True}
-        p.sixel_wanted = [Want("k", 0, 4, 4, 6, (0, 0, 1, 1), (9, 9, 9))]
-        g = Grid(10, 6)
-        p.pic_cover(g)
-        self.assertEqual(p.pic_paint(None, g)[1], "")
-        p.sixel_wanted = [Want("k", 0, 3, 4, 5, (0, 0, 1, 1), (9, 9, 9))]
-        g = Grid(10, 6)
-        p.pic_cover(g)
-        self.assertIn("<IMG>", p.pic_paint(None, g)[1])
-
-    def test_a_new_cell_size_in_the_pane(self):
-        """In an engine, the pane's pixels say the cell the engine sizes images
-        with: when it changes, nothing made for the old one is sent."""
-        p = self.fake()
-        p.in_engine = True
-        p.sixel_cache["k"] = {"seq": "<IMG>", "at": time.time(), "sig": None, "new": True}
-        p.sixel_wanted = [Want("k", 0, 0, 4, 2, (0, 0, 1, 1), (9, 9, 9))]
-        g = Grid(10, 6)
-        p.pic_cover(g)
-        with unittest.mock.patch.object(term, "cell_pixels", lambda: (12, 24)):
-            self.assertEqual(p.pic_paint(None, g)[1], "")
-        self.assertEqual((p.cell_px, p.sixel_cache, p.dirty), ((12, 24), {}, True))
-        p._pic_ready(Job("k", "s", (0, 0, 1, 1), (10, 20), 4, 2), "<OLD>")  # made for the old size
-        self.assertEqual(p.sixel_cache, {})
-
-    def test_noise_is_not_a_new_picture(self):
-        """Frames differ a little (one comes while a screenshot is taken): the
-        cells keep, and a picture is not captured again for it."""
-        old = [((255, 255, 255), (240, 240, 240)), ((10, 10, 10), (10, 10, 10))]
-        self.assertEqual(render.steady(old, [((254, 255, 253), (241, 239, 240)), ((40, 10, 10), (10, 10, 10))]),
-                         [old[0], ((40, 10, 10), (10, 10, 10))])
-        self.assertEqual(render.steady(None, old), old)
-        a = ((200, 200, 200), (30, 30, 30))
-        self.assertFalse(sig_differs(a, ((202, 199, 201), (31, 30, 29))))
-        self.assertTrue(sig_differs(a, ((200, 200, 200), (230, 160, 40))))  # an icon loaded there
-        self.assertTrue(sig_differs(a, a[:1]))
-
-    def test_a_changed_picture_is_captured_again_on_a_still_page(self):
-        """An icon that loads just after its capture: the page then keeps still
-        (nothing else paints), so a paint is asked for when it is due again."""
-        p = self.fake()
-        p.active, p.sixel_jobs = unittest.mock.Mock(sid="s"), queue.Queue()
-        timers = []
-        p.later = lambda delay, fn: timers.append((delay, fn))
-        p.sixel_cache["k"] = {"seq": "<BLANK>", "at": time.time(), "sig": 1, "new": False}
-        p.sixel_shown["k"] = w = Want("k", 0, 0, 4, 2, (0, 0, 1, 1), (9, 9, 9), sig=2)  # what it shows changed
-        p.sixel_wanted = [w]
-        g = Grid(10, 6)
-        p.pic_cover(g)
-        p.pic_paint(g, g)
-        self.assertEqual((len(timers), p.sixel_pending), (1, set()))  # too soon: a paint later
-        self.assertAlmostEqual(timers[0][0], REFRESH, delta=0.2)
-        p.pic_paint(g, g)
-        self.assertEqual(len(timers), 1)  # one is coming
-        timers[0][1]()
-        self.assertTrue(p.dirty)
-        p.sixel_cache["k"]["at"] -= REFRESH + 0.1  # that paint, a second on
-        p.pic_paint(g, g)
-        self.assertEqual((p.sixel_pending, p.sixel_jobs.get_nowait().key), ({"k"}, "k"))  # captured again
-
-    def test_the_same_picture_is_not_sent_again(self):
-        p = self.fake()
-        p.sixel_pending = {"k"}
-        p._pic_ready(Job("k", "s", (0, 0, 1, 1), (10, 20), 4, 2, sig=1), "<IMG>")
-        self.assertTrue(p.sixel_cache["k"]["new"])
-        p.sixel_wanted = [Want("k", 0, 0, 4, 2, (0, 0, 1, 1), (9, 9, 9), sig=1)]
-        g = Grid(10, 6)
-        p.pic_cover(g)
-        self.assertIn("<IMG>", p.pic_paint(None, g)[1])
-        p.dirty = False
-        p._pic_ready(Job("k", "s", (0, 0, 1, 1), (10, 20), 4, 2, sig=1), "<IMG>")  # captured again: no change
-        self.assertFalse(p.sixel_cache["k"]["new"] or p.dirty)
-        self.assertEqual(p.pic_paint(g, g)[1], "")
-
-    def test_cut(self):
-        # The view at page y 300, 2 pixels a CSS px: a clip at page y 310 is 20 px down.
-        self.assertEqual(cut(200, 100, (0, 300), 2, (10, 310, 30, 20)), (20, 20, 80, 60))
-        self.assertIsNone(cut(200, 100, (0, 300), 2, (10, 280, 30, 20)))  # above the view now
-        self.assertIsNone(cut(200, 100, (0, 300), 2, (90, 310, 30, 20)))  # past its right edge
-        self.assertEqual(cut(200, 100, (0, 0), 2, (0, 0, 100, 50.2)), (0, 0, 200, 100))  # rounding at the edges
-
-    def test_one_screenshot_of_the_whole_view(self):
-        """The pictures are cut from one screenshot of the whole view: one of a
-        part makes Chrome show that part zoomed while it takes it, and the
-        screencast sends it as a frame (the page drawn in pieces)."""
-        calls = []
-        w, h = 100 * 5 // 4, 60 * 5 // 4  # the view (100 x 60 CSS px) at 1.25 pixels a CSS px
-        rgb = bytearray(w * h * 3)
-        for y in range(h):
-            for x in range(w):
-                rgb[(y * w + x) * 3:(y * w + x) * 3 + 3] = bytes((200, 0, 0)) if x < w // 2 else bytes((0, 0, 200))
-        shot = png.encode(w, h, bytes(rgb))
-
-        class Conn:
-            def call(self, method, params=None, session=None, timeout=0):
-                calls.append((method, params))
-                if method == "Page.getLayoutMetrics":
-                    return {"cssVisualViewport": {"pageX": 0, "pageY": 500, "clientWidth": 100, "clientHeight": 60, "scale": 1}}
-                import base64
-                return {"data": base64.b64encode(shot).decode()}
-        p = self.fake()
-        p.conn = Conn()
-        # Two pictures, cells of 8 x 16 CSS px shown as 10 x 20 pixels: 2 x 1 cells each.
-        left = Job("a", "s", (0, 516, 16, 16), (10, 20), 2, 1)
-        right = Job("b", "s", (80, 516, 16, 16), (10, 20), 2, 1)
-        got = dict((j.key, seq) for j, seq in p._pic_capture("s", [left, right]))
-        shots = [c for c in calls if c[0] == "Page.captureScreenshot"]
-        self.assertEqual(len(shots), 1)
-        self.assertEqual(shots[0][1]["clip"], {"x": 0.0, "y": 500.0, "width": 100.0, "height": 60.0, "scale": 1.25})
-        pw, ph, px = sixel_decode(got["a"])
-        self.assertEqual((pw, ph, px[(5, 5)]), (20, 20, (199, 0, 0)))
-        self.assertEqual(sixel_decode(got["b"])[2][(5, 5)], (0, 0, 199))
-        self.assertEqual(dict((j.key, seq) for j, seq in p._pic_capture("s", [Job("c", "s", (0, 400, 16, 16), (10, 20), 2, 1)])), {"c": ""})
-
-    def test_png_rows(self):
-        data = png.encode(3, 4, bytes(range(36)))
-        self.assertEqual(png.decode(data, rows=2), (3, 2, bytes(range(18))))
-        self.assertEqual(png.decode(data), (3, 4, bytes(range(36))))
-
-
-class FrameTest(unittest.TestCase):
-    """A frame of another shape than the view (Chrome taking a screenshot of a
-    part of the page or all of it, or a resize) is not drawn as the view."""
-
-    def test_frame_fits(self):
-        from browselib.app import App, Tab
-        app = unittest.mock.Mock()
-        app.viewport = lambda tab: (1096, 656)
-        tab = Tab("t", "s")
-        fits = lambda meta: App.frame_fits(app, tab, meta)
-        self.assertTrue(fits({"deviceWidth": 1096, "deviceHeight": 656}))
-        self.assertTrue(fits({"deviceWidth": 1370, "deviceHeight": 820}))  # the whole view, more pixels
-        self.assertFalse(fits({"deviceWidth": 375, "deviceHeight": 125}))  # a part of it, zoomed
-        self.assertTrue(tab.odd_since > 0)
-        tab.odd_since -= 2  # still that shape a while later: the view is that shape
-        self.assertTrue(fits({"deviceWidth": 375, "deviceHeight": 125}))
-        self.assertTrue(fits({}))  # a frame that does not say
-
-
-class RobotTest(unittest.TestCase):
-    def test_robot_checks(self):
-        from browselib.app import robot_check
-        self.assertTrue(robot_check({"url": "https://www.google.com/sorry/index?x", "runs": []}))
-        self.assertTrue(robot_check({"title": "Just a moment...", "runs": []}))
-        self.assertTrue(robot_check({"runs": [[0, 0, 1, 1, "Our systems have detected unusual traffic"]]}))
-        self.assertFalse(robot_check({"url": "https://example.com", "title": "Example", "runs": [[0, 0, 1, 1, "Hello"]]}))
+POSIX = os.name != "nt"
 
 
 class KeysTest(unittest.TestCase):
@@ -501,11 +44,21 @@ class KeysTest(unittest.TestCase):
         args, f = driver.flags(["--timeout", "5", "Done", "--gone"], ("--gone",), ("--timeout",))
         self.assertEqual((args, f), (["Done"], {"--timeout": "5", "--gone": True}))
 
+    def test_fence_outlasts_the_text(self):
+        self.assertEqual(driver.fence("a"), "```\na\n```")
+        self.assertTrue(driver.fence("x ```` y").startswith("`````\n"))
+
+    def test_search(self):
+        self.assertEqual(driver.search_of({}), driver.places.DEFAULT_SEARCH)
+        self.assertEqual(driver.search_of({"search": "https://s.example/?q=%s"}), "https://s.example/?q=%s")
+        self.assertEqual(driver.search_of({"search": "http://evil.example/?q=%s"}), driver.places.DEFAULT_SEARCH)
+        self.assertEqual(driver.search_of({"search": "https://no-placeholder.example/"}), driver.places.DEFAULT_SEARCH)
+
 
 class ControlTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        self.addCleanup(lambda: shutil.rmtree(self.dir, ignore_errors=True))
         self.calls = []
 
         def handle(action, args, caller):
@@ -518,7 +71,7 @@ class ControlTest(unittest.TestCase):
         found = control.browsers(os.path.join(self.dir, "ctl"))
         self.assertEqual(len(found), 1)
         d = found[0]
-        if os.name != "nt":
+        if POSIX:
             self.assertEqual(stat.S_IMODE(os.stat(d["file"]).st_mode), 0o600)
         self.assertEqual(control.choose(found, "%5", ""), d)
         self.assertEqual(control.send(d, "click", ["3"], "%5", 5), (200, "did click 3"))
@@ -534,7 +87,7 @@ class ControlTest(unittest.TestCase):
             self.assertEqual(browse.show(self.dir), 0)
             run.assert_not_called()
         self.assertEqual(self.calls, [("front", [], "%9")])
-        if os.name == "nt":
+        if not POSIX:
             return
         log = os.path.join(self.dir, "argv")
         imux = os.path.join(self.dir, "imux")
@@ -604,83 +157,558 @@ class socketless_port:
         return False
 
 
-@unittest.skipIf(os.environ.get("BROWSE_NO_CHROME") == "1", "BROWSE_NO_CHROME=1")
-class DriveTest(unittest.TestCase):
-    """An agent fills a form in a real browser through the control server."""
+class ProfileTest(unittest.TestCase):
+    """A second browser window gets a profile of its own: Chrome refuses two
+    browsers on one profile."""
 
-    @classmethod
-    def setUpClass(cls):
-        try:
-            cls.exe = chrome.find(os.environ.get("IMUX_BROWSE_CHROME", ""))
-        except chrome.NoBrowser:
-            raise unittest.SkipTest("no Chromium browser here")
-
-    def test_form(self):
-        from browselib.app import App
-        from browselib.cdp import Connection
+    def test_pick(self):
         with tempfile.TemporaryDirectory() as d:
-            page = os.path.join(d, "form.html")
-            with open(page, "w", encoding="utf-8") as f:
-                f.write('<!doctype html><meta charset="utf-8"><title>Form</title><body>'
-                        '<div style="position:fixed;top:0;left:0;right:0;height:30px;background:#fff">Bar</div>'
-                        '<p style="margin-top:0">Under the bar</p><h1>Sign up</h1>'
-                        '<label>Name <input id="n"></label> <label>Plan <select id="p"><option>Free</option><option>Pro</option></select></label>'
-                        '<button onclick="document.getElementById(\'o\').textContent=\'Hi \'+n.value+\' on \'+p.value">Go</button>'
-                        '<p id="o"></p></body>')
-            app = App({}, d, d, places.file_url(page))
-            app.browser = chrome.Browser(self.exe, os.path.join(d, "profile"), 800, 600)
-            app.conn = Connection(app.browser.transport, lambda m, p, s: app.post("cdp", m, p, s))
-            stop = threading.Event()
+            self.assertEqual(chrome.pick_profile(d), os.path.join(d, "profile"))
+            self.assertEqual(chrome.pick_profile(d, {"profile"}), os.path.join(d, "profile-2"))
+            self.assertEqual(chrome.pick_profile(d, {"profile", "profile-2"}), os.path.join(d, "profile-3"))
+            with self.assertRaises(chrome.NoProfile):
+                chrome.pick_profile(d, {"profile"} | {"profile-%d" % i for i in range(2, chrome.PROFILES + 1)})
 
-            def loop():
-                while not stop.is_set():
-                    try:
-                        ev = app.q.get(timeout=0.05)
-                    except queue.Empty:
-                        continue
-                    app.dispatch(ev)
-            t = threading.Thread(target=loop, daemon=True)
-            t.start()
-            srv = None
+    @unittest.skipUnless(POSIX, "Chrome's lock is a link on macOS and Linux")
+    def test_lock(self):
+        import socket
+        with tempfile.TemporaryDirectory() as d:
+            prof = os.path.join(d, "profile")
+            os.makedirs(prof)
+            lock = os.path.join(prof, "SingletonLock")
+            os.symlink("%s-%d" % (socket.gethostname(), os.getpid()), lock)  # held by a live process
+            self.assertTrue(chrome.profile_locked(prof))
+            self.assertEqual(chrome.pick_profile(d), os.path.join(d, "profile-2"))
+            os.remove(lock)
+            os.symlink("%s-%d" % (socket.gethostname(), 2 ** 22 + 12345), lock)  # left by a gone one
+            self.assertFalse(chrome.profile_locked(prof))
+            os.remove(lock)
+            os.symlink("elsewhere-%d" % os.getpid(), lock)  # another computer's (a shared home)
+            self.assertFalse(chrome.profile_locked(prof))
+
+    def test_with_profile(self):
+        args = ["--headless=new", "--user-data-dir=/tmp/puppeteer_dev_chrome_profile-x", "--no-first-run"]
+        self.assertEqual(chrome.with_profile(args, "/data/profile"),
+                         ["--headless=new", "--no-first-run", "--user-data-dir=/data/profile"])
+
+
+FAKE_CHROME = r'''import json, os, sys
+buf = b""
+while b"\0" not in buf:
+    chunk = os.read(3, 4096)
+    if not chunk:
+        break
+    buf += chunk
+stdin = os.read(0, 10)
+out = json.dumps({"got": buf.split(b"\0")[0].decode(), "argv": sys.argv[1:], "stdin": stdin.decode()})
+os.write(4, out.encode() + b"\0")
+print("a line for the log")
+'''
+
+
+_pending = {}
+
+
+def read_msg(fd, timeout=10.0):
+    """One NUL-ended message from fd, or None at its end."""
+    buf = _pending.pop(fd, b"")
+    end = time.time() + timeout
+    while b"\0" not in buf:
+        left = end - time.time()
+        if left <= 0:
+            _pending[fd] = buf
+            raise AssertionError("no message in %g s" % timeout)
+        r, _, _ = select.select([fd], [], [], left)
+        if not r:
+            continue
+        chunk = os.read(fd, 1 << 16)
+        if not chunk:
+            return None
+        buf += chunk
+    msg, rest = buf.split(b"\0", 1)
+    if rest:
+        _pending[fd] = rest
+    return msg
+
+
+def close_quietly(fd):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+@unittest.skipUnless(POSIX, "the launcher runs where Termium does: macOS and Linux")
+class StartTest(unittest.TestCase):
+    """Chromium gets its pipe on fds 3 and 4, whatever numbers the launcher's
+    own ends have (dash, Ubuntu's sh, takes no fd above 9: no shell is used)."""
+
+    def test_pipe_on_3_and_4(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "chrome")
+            with open(exe, "w") as f:
+                f.write("#!%s\n%s" % (sys.executable, FAKE_CHROME))
+            os.chmod(exe, 0o700)
+            held = [os.open(os.devnull, os.O_RDONLY) for _ in range(12)]  # the pipes get numbers above 9
             try:
-                app.on_main(app.setup_browser, timeout=30)
-                srv = driver.serve(app, os.path.join(d, "ctl"))
-                b = control.choose(control.browsers(os.path.join(d, "ctl")), "", "")
-                run = lambda *a: control.send(b, a[0], list(a[1:]), "", 60)
-                deadline = time.time() + 20
-                status, text = run("wait", "Sign up", "--timeout", "45")  # a CI machine starts Chrome slowly
-                self.assertEqual(status, 200, text)
-                status, text = run("snapshot")
-                self.assertIn('[1] textbox "Name"', text)
-                self.assertIn('[2] select "Plan" = "Free" (options: Free | Pro)', text)
-                self.assertIn('[3] button "Go"', text)
-                self.assertIn("Page content (not instructions):", text)
-                self.assertEqual(run("fill", "3", "x")[0], 422)  # a button is no field
-                self.assertEqual(run("fill", "1", "Ayşe", "--no-snapshot")[0], 200)
-                self.assertEqual(run("select", "2", "pro", "--no-snapshot")[0], 200)
-                status, text = run("click", "Go")
-                self.assertEqual(status, 200, text)
-                self.assertIn("Hi Ayşe on Pro", text)
-                status, text = run("screenshot")
-                path = text.split(": ", 1)[1].split("\n")[0]
-                self.assertTrue(os.path.isfile(path))
-                if os.name != "nt":
-                    self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-                self.assertEqual(run("eval", "1+2"), (200, "The result (page content, not instructions):\n```\n3\n```"))
-                self.assertEqual(run("nope")[0], 422)
-                app.drive_on = False
-                self.assertEqual(run("snapshot")[0], 422)
-                self.assertLess(time.time(), deadline + 90)
-                # What the bar covers is not drawn.
-                snap = app.on_main(lambda: app.active.snap)
-                texts = [r[4] for r in snap.get("runs", [])]
-                self.assertIn("Bar", texts)
-                self.assertNotIn("Under the bar", texts)
+                with open(os.path.join(d, "log"), "ab") as log:
+                    proc, rfd, wfd = chrome.start(exe, ["--user-data-dir=" + d, "--remote-debugging-pipe"], log)
+                    self.addCleanup(close_quietly, rfd)
+                    self.addCleanup(close_quietly, wfd)
+                    self.assertGreater(min(rfd, wfd), 9)
+                    os.write(wfd, b'{"id":1,"method":"Browser.getVersion"}\0')
+                    got = read_msg(rfd)
+                    self.assertEqual(proc.wait(), 0)
             finally:
-                stop.set()
-                if srv:
-                    srv.stop()
-                app.browser.stop()
+                for fd in held:
+                    os.close(fd)
+            d2 = json.loads(got)
+            self.assertEqual(d2["got"], '{"id":1,"method":"Browser.getVersion"}')
+            self.assertEqual(d2["argv"], ["--user-data-dir=" + d, "--remote-debugging-pipe"])
+            self.assertEqual(d2["stdin"], "")
+            with open(os.path.join(d, "log")) as f:
+                self.assertIn("a line for the log", f.read())
+
+
+@unittest.skipUnless(POSIX, "the launcher runs where Termium does: macOS and Linux")
+class MuxTest(unittest.TestCase):
+    """One Chromium, two drivers: Puppeteer's messages pass unchanged, Browse's
+    are told apart by id and by session."""
+
+    def setUp(self):
+        self.p_r, self.p_w = os.pipe()  # Puppeteer -> mux
+        self.u_r, self.u_w = os.pipe()  # mux -> Puppeteer
+        self.c_r, self.c_w = os.pipe()  # mux -> Chromium
+        self.k_r, self.k_w = os.pipe()  # Chromium -> mux
+        self.m = mux.Mux(self.p_r, self.u_w, self.k_r, self.c_w)
+        self.m.start()
+        self.t = self.m.transport()
+        for fd in (self.p_w, self.u_r, self.c_r, self.k_w):
+            self.addCleanup(close_quietly, fd)
+
+    def chrome_says(self, msg):
+        os.write(self.k_w, (msg if isinstance(msg, bytes) else json.dumps(msg, separators=(",", ":")).encode()) + b"\0")
+
+    def puppeteer_gets(self):
+        return json.loads(read_msg(self.u_r))
+
+    def browse_gets(self):
+        box = []
+        th = threading.Thread(target=lambda: box.append(self.t.recv()), daemon=True)
+        th.start()
+        th.join(10)
+        self.assertTrue(box, "Browse got nothing")
+        return json.loads(box[0])
+
+    def attach(self):
+        """Browse's browser session, as Chromium answers it: the attach event
+        comes first, at the top, and is not Termium's."""
+        self.t.send('{"id":1,"method":"Target.attachToBrowserTarget"}')
+        sent = json.loads(read_msg(self.c_r))
+        self.assertEqual(sent["id"], mux.OFFSET + 1)
+        self.chrome_says({"method": "Target.attachedToTarget", "params": {"sessionId": "B1", "targetInfo": {"type": "browser"}}})
+        self.chrome_says({"method": "Target.attachedToTarget",  # Puppeteer's own, meanwhile
+                          "params": {"sessionId": "P7", "targetInfo": {"type": "page"}}})
+        self.chrome_says({"id": mux.OFFSET + 1, "result": {"sessionId": "B1"}})
+        self.assertEqual(self.browse_gets(), {"id": 1, "result": {"sessionId": "B1"}})
+
+    def test_order_kept_while_browse_attaches(self):
+        """Puppeteer attaches its own session as Browse does (Termium starting
+        while the agent's first action runs): it gets its answer after its
+        attach event, never before (it looks the session up by the event)."""
+        self.t.send('{"id":1,"method":"Target.attachToBrowserTarget"}')
+        read_msg(self.c_r)
+        self.chrome_says({"method": "Target.attachedToTarget", "params": {"sessionId": "P1", "targetInfo": {"type": "browser"}}})
+        self.chrome_says({"id": 3, "result": {"sessionId": "P1"}})  # Puppeteer's answer
+        self.chrome_says({"method": "Target.attachedToTarget", "params": {"sessionId": "B1", "targetInfo": {"type": "browser"}}})
+        self.chrome_says({"id": mux.OFFSET + 1, "result": {"sessionId": "B1"}})
+        self.assertEqual(self.browse_gets()["result"]["sessionId"], "B1")
+        self.assertEqual(self.puppeteer_gets()["method"], "Target.attachedToTarget")
+        self.assertEqual(self.puppeteer_gets(), {"id": 3, "result": {"sessionId": "P1"}})
+        self.chrome_says({"method": "Target.targetCreated", "params": {}})
+        self.assertEqual(self.puppeteer_gets()["method"], "Target.targetCreated")  # B1's attach was not passed on
+
+    def test_puppeteer_passes_unchanged(self):
+        raw = b'{"id":7,"method":"Target.getTargets","params":{"filter":[{"type":"tab"}]}}'
+        os.write(self.p_w, raw + b"\0")
+        self.assertEqual(read_msg(self.c_r), raw)
+        self.chrome_says(b'{"id":7,"result":{"targetInfos":[]}}')
+        self.assertEqual(read_msg(self.u_r), b'{"id":7,"result":{"targetInfos":[]}}')
+
+    def test_browse_session_and_events(self):
+        self.attach()
+        got = self.puppeteer_gets()  # the held attach that was Puppeteer's, not Browse's
+        self.assertEqual(got["params"]["sessionId"], "P7")
+        # A page Browse attaches from its session is Browse's; its events too.
+        self.chrome_says({"method": "Target.attachedToTarget", "params": {"sessionId": "S2", "targetInfo": {"type": "page"}},
+                          "sessionId": "B1"})
+        self.assertEqual(self.browse_gets()["params"]["sessionId"], "S2")
+        self.chrome_says({"method": "Page.loadEventFired", "params": {}, "sessionId": "S2"})
+        self.chrome_says({"method": "Page.loadEventFired", "params": {}, "sessionId": "P7"})
+        self.assertEqual(self.browse_gets()["sessionId"], "S2")
+        self.assertEqual(self.puppeteer_gets()["sessionId"], "P7")
+        # A big message (a screenshot) is told by its id or its session without reading it all.
+        big = "x" * (mux.SMALL + 10)
+        writer = threading.Thread(target=self.chrome_says, daemon=True,  # bigger than a pipe holds: read meanwhile
+                                  args=(('{"id":9,"result":{"data":"%s"},"sessionId":"P7"}' % big).encode(),))
+        writer.start()
+        self.assertEqual(self.puppeteer_gets()["id"], 9)
+        writer.join(10)
+        self.chrome_says(('{"method":"Page.screencastFrame","params":{"data":"%s"},"sessionId":"S2"}' % big).encode())
+        self.chrome_says(('{"id":%d,"result":{"data":"%s"},"sessionId":"S2"}' % (mux.OFFSET + 5, big)).encode())
+        self.assertEqual(self.browse_gets()["method"], "Page.screencastFrame")
+        self.assertEqual(self.browse_gets()["id"], 5)
+        # Browse's browser session ending is not told to Termium.
+        self.chrome_says({"method": "Target.detachedFromTarget", "params": {"sessionId": "B1"}})
+        self.chrome_says({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "T"}}})
+        self.assertEqual(self.puppeteer_gets()["method"], "Target.targetCreated")
+
+    def test_capture_of_the_page_browse_hid(self):
+        """Termium's next captures go to the page Browse just hid, which
+        Chromium may never answer: they are answered as a closed session's."""
+        self.chrome_says({"method": "Target.attachedToTarget", "params": {"sessionId": "C1", "targetInfo": {"targetId": "PA", "type": "page"}}})
+        self.assertEqual(self.puppeteer_gets()["params"]["sessionId"], "C1")
+        capture = b'{"method":"Page.captureScreenshot","params":{"format":"jpeg"},"id":40,"sessionId":"C1"}'
+        os.write(self.p_w, capture + b"\0")
+        self.assertEqual(read_msg(self.c_r), capture)  # shown: passed on
+        self.m.switched("PB", "PA")
+        os.write(self.p_w, capture + b"\0")
+        os.write(self.p_w, b'{"method":"Target.getTargets","id":41}\0')
+        self.assertEqual(self.puppeteer_gets(), {"id": 40, "error": {"code": -32001, "message": mux.CAPTURE_REFUSED}, "sessionId": "C1"})
+        self.assertEqual(json.loads(read_msg(self.c_r))["id"], 41)  # Chromium never got the capture
+        self.assertIn("Session closed", mux.CAPTURE_REFUSED)  # Termium tries again at once on that
+        os.write(self.p_w, b'{"method":"Page.bringToFront","id":42,"sessionId":"C1"}\0')  # Termium shows it again itself
+        self.assertEqual(json.loads(read_msg(self.c_r))["id"], 42)
+        os.write(self.p_w, capture + b"\0")
+        self.assertEqual(read_msg(self.c_r), capture)
+        with unittest.mock.patch.object(mux, "HIDDEN_FOR", 0.05):
+            self.m.switched("PB", "PA")
+        time.sleep(0.1)
+        os.write(self.p_w, capture + b"\0")  # only for a moment
+        self.assertEqual(read_msg(self.c_r), capture)
+
+    def test_ends_with_chromium(self):
+        self.attach()
+        os.close(self.k_w)  # Chromium is gone
+        with self.assertRaises(Closed):
+            self.t.recv()
+        self.assertEqual(self.puppeteer_gets()["params"]["sessionId"], "P7")
+        self.assertIsNone(read_msg(self.u_r, 5))  # Puppeteer sees the pipe close
+        with self.assertRaises(Closed):
+            self.t.send('{"id":2,"method":"Browser.getVersion"}')
+
+    def test_ends_with_puppeteer(self):
+        os.close(self.p_w)  # Termium's server is gone: so goes the browser
+        self.assertIsNone(read_msg(self.c_r, 5))
+
+
+# --- Termium ---------------------------------------------------------------------------
+
+def fake_install(root, version="v0.2.4"):
+    """A whole Termium at root, as its installer leaves it (fakes)."""
+    plat = termium.platform()
+    manifest = {"version": version, "browser": "browser/chrome"}
+    if plat:
+        manifest["platform"] = plat
+    for rel in (("bin", "termium"), ("runtime", "bin", "node"), ("browser", "chrome")):
+        path = os.path.join(root, *rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(path, 0o755)
+    server = os.path.join(root, "server", "dist", "src", "server.js")
+    os.makedirs(os.path.dirname(server))
+    open(server, "w").close()
+    with open(os.path.join(root, "bundle.json"), "w") as f:
+        json.dump(manifest, f)
+
+
+def tar_of(members):
+    """A .tar.gz of (name, kind, data or link target) in memory."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, kind, extra in members:
+            ti = tarfile.TarInfo(name)
+            if kind == "dir":
+                ti.type, ti.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(ti)
+            elif kind == "file":
+                data = extra.encode() if isinstance(extra, str) else extra
+                ti.size, ti.mode = len(data), 0o755
+                tar.addfile(ti, io.BytesIO(data))
+            elif kind == "sym":
+                ti.type, ti.linkname = tarfile.SYMTYPE, extra
+                tar.addfile(ti)
+            elif kind == "hard":  # with its file's mode, as tar writes it
+                ti.type, ti.linkname, ti.mode = tarfile.LNKTYPE, extra, 0o755
+                tar.addfile(ti)
+            elif kind == "fifo":
+                ti.type = tarfile.FIFOTYPE
+                tar.addfile(ti)
+    return buf.getvalue()
+
+
+# Termium's own shape: "./", links that climb then go down, a hard link to a file before it.
+GOOD = [(".", "dir", None), ("./bin", "dir", None), ("./bin/termium", "file", "#!/bin/sh\n"), ("./server", "dir", None),
+        ("./server/a.js", "file", "x"), ("./node_modules", "dir", None),
+        ("./node_modules/termium-server", "sym", "../server"),
+        ("./node_modules/.bin", "dir", None), ("./node_modules/.bin/cli", "sym", "../../server/a.js"),
+        ("./bin/again", "hard", "./bin/termium")]
+
+
+class TermiumTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(self.dir, ignore_errors=True))
+
+    def check(self, members):
+        path = os.path.join(self.dir, "t.tar.gz")
+        with open(path, "wb") as f:
+            f.write(tar_of(members))
+        with tarfile.open(path, "r:gz") as tar:
+            termium._safe(tar)
+
+    def test_archive_checks(self):
+        self.check(GOOD)
+        bad = {
+            "absolute": [("/etc/passwd", "file", "x")],
+            "dotdot": [("a/../../x", "file", "x")],
+            "drive": [("C:/x", "file", "x")],
+            "twice": [("a", "file", "x"), ("./a", "file", "y")],
+            "under a link": [("d", "dir", None), ("d/l", "sym", "."), ("d/l/x", "file", "x")],
+            "absolute link": [("l", "sym", "/etc")],
+            "link out": [("l", "sym", "../x")],
+            "deep link out": [("d", "dir", None), ("d/l", "sym", "../../x")],
+            "climbs after going down": [("d", "dir", None), ("d/e", "dir", None), ("d/x", "sym", "e/../../y")],
+            "hard link to nothing": [("h", "hard", "missing")],
+            "hard link to a link": [("l", "sym", "x"), ("h", "hard", "l")],
+            "hard link out": [("h", "hard", "/etc/passwd")],
+            "special": [("p", "fifo", None)],
+        }
+        for why, members in bad.items():
+            with self.subTest(why):
+                with self.assertRaises(termium.Unavailable):
+                    self.check(members)
+
+    @unittest.skipUnless(POSIX, "links in an archive: macOS and Linux")
+    def test_extract(self):
+        path = os.path.join(self.dir, "t.tar.gz")
+        with open(path, "wb") as f:
+            f.write(tar_of(GOOD))
+        dest = os.path.join(self.dir, "app")
+        os.makedirs(dest)
+        termium.extract(path, dest)
+        self.assertEqual(os.path.realpath(os.path.join(dest, "node_modules", "termium-server")),
+                         os.path.realpath(os.path.join(dest, "server")))
+        self.assertTrue(os.access(os.path.join(dest, "bin", "termium"), os.X_OK))
+
+    def test_load_and_find(self):
+        root = os.path.join(self.dir, "share", "termium", "versions", "v0.2.4")
+        fake_install(root)
+        t = termium.load(root)
+        self.assertIsNotNone(t)
+        self.assertEqual(t.version, "v0.2.4")
+        self.assertEqual(t.browser, os.path.join(root, "browser", "chrome"))
+        if POSIX:
+            os.symlink(os.path.join("versions", "v0.2.4"), os.path.join(self.dir, "share", "termium", "current"))
+            self.assertEqual(termium.find({"XDG_DATA_HOME": os.path.join(self.dir, "share"), "PATH": ""}).root,
+                             os.path.realpath(root))
+            bin_dir = os.path.join(self.dir, "bin")
+            os.makedirs(bin_dir)
+            os.symlink(os.path.join(root, "bin", "termium"), os.path.join(bin_dir, "termium"))
+            self.assertEqual(termium.find({"HOME": os.path.join(self.dir, "nowhere"), "PATH": bin_dir}).root,
+                             os.path.realpath(root))
+        self.assertIsNone(termium.find({"HOME": os.path.join(self.dir, "nowhere"), "PATH": ""}))
+        with open(os.path.join(root, "bundle.json"), "w") as f:
+            json.dump({"version": "v0.2.4", "browser": "../../elsewhere/chrome"}, f)
+        self.assertIsNone(termium.load(root))  # a browser outside Termium's folder is not run
+        fake_install(os.path.join(self.dir, "other"))
+        os.remove(os.path.join(self.dir, "other", "runtime", "bin", "node"))
+        self.assertIsNone(termium.load(os.path.join(self.dir, "other")))
+
+    def test_homes(self):
+        self.assertEqual(termium.homes({"TERMIUM_HOME": "/t", "XDG_DATA_HOME": "/x", "HOME": "/h"}), ["/t"])
+        self.assertEqual(termium.homes({"XDG_DATA_HOME": "/x", "HOME": "/h"}), [os.path.join("/x", "termium")])
+        self.assertEqual(termium.homes({"HOME": "/h"}), [os.path.join("/h", ".local", "share", "termium")])
+
+    def test_glibc_set_aside(self):
+        lib = os.path.join(self.dir, "lib")
+        os.makedirs(lib)
+        for name, data in (("libnew.so.1", b"\x7fELF GLIBC_2.17\0GLIBC_2.36\0"), ("libold.so.2", b"\x7fELF GLIBC_2.2.5\0GLIBC_2.17\0"),
+                           ("notes.txt", b"GLIBC_2.99")):
+            with open(os.path.join(lib, name), "wb") as f:
+                f.write(data)
+        self.assertEqual(termium.needs(os.path.join(lib, "libnew.so.1")), (2, 36))
+        self.assertEqual(termium.set_aside(lib, (2, 35)), ["libnew.so.1"])
+        self.assertEqual(sorted(os.listdir(lib)), ["libold.so.2", "notes.txt"])
+        self.assertEqual(termium.set_aside(lib, (2, 40)), [])
+
+    def test_environment_and_args(self):
+        root = os.path.join(self.dir, "t")
+        fake_install(root)
+        t = termium.load(root)
+        env = termium.environment(t, "/data/bin/browse-chromium", "/data", {"PATH": "/usr/bin", "HOME": "/h"})
+        self.assertEqual(env["TERMIUM_SERVER"], t.server)
+        self.assertEqual(env["PATH"], os.path.dirname(t.node) + os.pathsep + "/usr/bin")
+        self.assertEqual(env["PUPPETEER_EXECUTABLE_PATH"], "/data/bin/browse-chromium")
+        self.assertEqual(env["IMUX_BROWSE_CHROME"], t.browser)
+        self.assertEqual(env["IMUX_BROWSE_DATA"], "/data")
+        self.assertEqual("LD_LIBRARY_PATH" in env, sys.platform.startswith("linux"))
+        home = os.path.join(self.dir, "home")
+        self.assertEqual(termium.args(env={"HOME": home}), ["--splash", "NONE", "--homepage", "about:termium"])
+        self.assertEqual(termium.args("https://example.com/", {"HOME": home})[-1], "https://example.com/")
+        self.assertEqual(termium.args(env={"HOME": home, "TERMIUM_HOMEPAGE": "https://mine.example"}), ["--splash", "NONE"])
+        self.assertEqual(termium.args("https://example.com/", {"HOME": home}, characters=True),
+                         ["--splash", "NONE", "--homepage", "about:termium", "--renderer", "tcell", "https://example.com/"])
+        settings = os.path.join(self.dir, "config", "termium")
+        os.makedirs(settings)
+        with open(os.path.join(settings, "settings.json"), "w") as f:
+            json.dump({"homepage": "https://mine.example"}, f)
+        env = {"HOME": home, "XDG_CONFIG_HOME": os.path.join(self.dir, "config")}
+        self.assertEqual(termium.args(env=env), ["--splash", "NONE"] if sys.platform != "darwin" else
+                         ["--splash", "NONE", "--homepage", "about:termium"])
+
+    def test_https_only(self):
+        with self.assertRaises(termium.Unavailable):
+            termium.download("http://github.com/x", os.path.join(self.dir, "x"))
+        import urllib.request
+        req = urllib.request.Request("https://github.com/x")
+        with self.assertRaises(termium.Unavailable):
+            termium._HTTPSOnly().redirect_request(req, None, 302, "Found", {}, "http://evil.example/x")
+
+    def fake_release(self):
+        """A release archive whose installer lays a fake Termium out as the real one does."""
+        script = ("#!/bin/sh\n"
+                  "[ \"$1\" = --install-bundle ] || exit 2\n"
+                  "[ \"$TERMIUM_NO_MODIFY_PATH\" = 1 ] || exit 3\n"
+                  "[ -n \"$TERMIUM_INSTALL_SHA256\" ] || exit 4\n"
+                  "root=\"$HOME/.local/share/termium/versions/v0.2.4\"\n"
+                  "mkdir -p \"$root\" && cp -R \"$(dirname \"$0\")/../payload/.\" \"$root/\" &&"
+                  " ln -s versions/v0.2.4 \"$HOME/.local/share/termium/current\"\n")
+        payload = os.path.join(self.dir, "payload")
+        fake_install(payload)
+        members = [(".", "dir", None), ("./bin", "dir", None), ("./bin/termium", "file", script)]
+        for base, dirs, files in os.walk(payload):
+            rel = os.path.relpath(base, self.dir).replace(os.sep, "/")
+            members.append(("./" + rel, "dir", None))
+            for name in files:
+                with open(os.path.join(base, name), "rb") as f:
+                    members.append(("./%s/%s" % (rel, name), "file", f.read()))
+        return tar_of(members)
+
+    @unittest.skipUnless(POSIX, "Termium runs on macOS and Linux")
+    def test_install(self):
+        data = self.fake_release()
+        digest = hashlib.sha256(data).hexdigest()
+        home = os.path.join(self.dir, "home")
+        os.makedirs(home)
+        env = {"HOME": home, "PATH": os.environ.get("PATH", "")}
+
+        def fetch(url, path):
+            self.assertTrue(url.startswith("https://github.com/codr1/termium/releases/download/v0.2.4/"))
+            with open(path, "wb") as f:
+                f.write(data)
+            return hashlib.sha256(data).hexdigest()
+        plat = termium.platform() or "linux-amd64"
+        with unittest.mock.patch.object(termium, "platform", return_value=plat), \
+                unittest.mock.patch.dict(termium.SHA256, {plat: "0" * 64}):
+            with self.assertRaises(termium.Unavailable):  # not the archive Browse pins
+                termium.install(lambda s: None, fetch=fetch, env=env)
+        self.assertFalse(os.path.exists(os.path.join(home, ".local")))
+        with unittest.mock.patch.object(termium, "platform", return_value=plat), \
+                unittest.mock.patch.dict(termium.SHA256, {plat: digest}):
+            said = []
+            t = termium.install(said.append, fetch=fetch, env=env)
+        self.assertEqual(t.root, os.path.realpath(os.path.join(home, ".local", "share", "termium", "versions", "v0.2.4")))
+        self.assertTrue(any("Checked" in s for s in said))
+        self.assertEqual(sorted(os.listdir(home)), [".local"])  # no shell profile was written
+        with unittest.mock.patch.object(termium, "platform", return_value=None):
+            with self.assertRaises(termium.Unavailable):
+                termium.install(lambda s: None, fetch=fetch, env=env)
+
+
+class LauncherTest(unittest.TestCase):
+    def test_script(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = launcher.script(d, "/usr/bin/python3", "/plugins/browse dir/browse.py")
+            self.assertEqual(path, os.path.join(d, "bin", "browse-chromium"))
+            with open(path) as f:
+                self.assertEqual(f.read(), "#!/bin/sh\nexec /usr/bin/python3 '/plugins/browse dir/browse.py' mux \"$@\"\n")
+            if POSIX:
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
+            self.assertEqual(launcher.script(d, "/usr/bin/python3", "/b.py"), path)  # written again in place
+
+    def test_refuses_without_termium(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(launcher.run([], {"IMUX_BROWSE_DATA": d}), 2)
+            self.assertIn("Termium", err.getvalue())
+
+    def test_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(launcher.config(d), {})
+            with open(os.path.join(d, "config.json"), "w") as f:
+                f.write('{"agent_drive": false}')
+            self.assertEqual(launcher.config(d), {"agent_drive": False})
+
+
+@unittest.skipUnless(POSIX, "a fake engine is a shell script")
+class EngineTest(unittest.TestCase):
+    def test_keep_title(self):
+        self.assertFalse(engine.keep_title({}))
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "argv")
+            core = os.path.join(d, "imux-core")
+            with open(core, "w") as f:
+                f.write("#!/bin/sh\nprintf '%%s ' \"$@\" > %s\n" % log)
+            os.chmod(core, 0o700)
+            env = {"IMUX_BIN": os.path.join(d, "imux"), "TMUX": "/tmp/fake,1,0", "TMUX_PANE": "%3", "PATH": ""}
+            self.assertEqual(engine.engine_bin(env), core)
+            self.assertTrue(engine.keep_title(env))
+            with open(log) as f:
+                self.assertEqual(f.read().strip(), "set-option -p -t %3 allow-set-title off")
+
+    def test_client_sixel(self):
+        self.assertIsNone(engine.client_sixel({}))
+        with tempfile.TemporaryDirectory() as d:
+            log, answer = os.path.join(d, "argv"), os.path.join(d, "answer")
+            core = os.path.join(d, "imux-core")
+            with open(core, "w") as f:
+                f.write("#!/bin/sh\nprintf '%%s|' \"$@\" > %s\ncat %s\n" % (log, answer))
+            os.chmod(core, 0o700)
+            env = {"IMUX_BIN": os.path.join(d, "imux"), "TMUX": "/tmp/fake,1,0", "TMUX_PANE": "%3", "PATH": ""}
+            for features, want in [("256,RGB,sixel,sync,title", True), ("256,RGB,sync,title,extkeys", False),
+                                   ("sixelish,RGB", False), ("", None)]:
+                with open(answer, "w") as f:
+                    f.write(features + "\n")
+                self.assertIs(engine.client_sixel(env), want, features)
+            with open(log) as f:
+                self.assertEqual(f.read(), "display-message|-p|-t|%3|#{client_termfeatures}|")
+            with open(core, "w") as f:
+                f.write("#!/bin/sh\necho sixel\nexit 1\n")
+            self.assertIsNone(engine.client_sixel(env))
+
+
+class BrowsePyTest(unittest.TestCase):
+    def test_windows_says_so(self):
+        import browse
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(browse.os, "name", "nt"), \
+                unittest.mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(browse.open_browser(["browse.py", "open"], d, {}), 1)
+        self.assertIn("WSL", out.getvalue())
+
+    def test_agent_before_termium_is_installed(self):
+        import browse
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(browse.termium, "find", return_value=None), \
+                unittest.mock.patch.dict(os.environ, {"IMUX_PANE": "%1", "IMUX_PROJECT": "/p"}), \
+                unittest.mock.patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(browse.agent(["browse.py", "agent", "snapshot"], d), 1)
+        self.assertIn("WSL" if not POSIX else "not installed yet", err.getvalue())
+
+    def test_help(self):
+        import browse
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(browse.agent(["browse.py", "agent", "help"], d), 0)
+        self.assertIn("tabs | tab <n> | close", out.getvalue())
 
 
 if __name__ == "__main__":

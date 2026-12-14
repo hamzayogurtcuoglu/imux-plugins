@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""browse: a real browser in an i-mux pane, beside your agent.
+"""browse: a real browser in an i-mux pane, beside your agent (D204).
 
-An i-mux plugin. Chrome (or Chromium, Edge, Brave) runs headless and draws
-the page; the pane shows its text as text and its pictures as half blocks,
-with tabs, an address bar, find, zoom and a console. What you point at goes
-to the agent: an element, a screenshot, the console's errors, the page.
+Termium (https://github.com/codr1/termium, MIT) draws the page in the pane as
+one picture: Chromium, as sharp as on the desktop. Browse installs it when it
+is not installed (after asking), runs it, and lets your agent drive the same
+browser while you watch: open pages, read them, click, type.
 
-  browse.py open [address]   the browser, in the terminal it runs in
+  browse.py open [address]   the browser in this terminal (Termium)
   browse.py show             the project's open browser to the front, else a new one in a tab
   browse.py agent <action>   an agent drives the browser beside it (agent help)
-  browse.py doctor           which browser it would use, and the terminal
+  browse.py doctor           where Termium is, and the terminal
+  browse.py mux …            (Termium's server starts it as its Chromium)
 
 Settings: IMUX_PLUGIN_DATA/config.json (all optional):
-  {"chrome": "/path/to/chrome", "search": "https://duckduckgo.com/?q=%s", "zoom": 3}
+  {"search": "https://duckduckgo.com/?q=%s", "agent_drive": true}
 
 Python 3.8 or newer, the standard library only.
 """
@@ -23,7 +24,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from browselib import chrome  # noqa: E402
+from browselib import termium  # noqa: E402
+
+NO_WINDOWS = ("Browse draws pages with Termium, which has no Windows build yet (and Windows' console\n"
+              "drops the pictures it sends). Run i-mux in WSL (Ubuntu in Windows Terminal) and open\n"
+              "Browse there.")
 
 
 def data_dir() -> str:
@@ -51,6 +56,63 @@ def wait_key() -> None:
             pass
 
 
+def ask_install():
+    """Offers to install Termium in the pane; the installed one, or None."""
+    plat = termium.platform()
+    if plat not in termium.SHA256:
+        print("Browse draws pages with Termium, which runs on Linux x86-64 and macOS only.")
+        wait_key()
+        return None
+    print("Browse draws pages with Termium (github.com/codr1/termium, MIT): Chromium in the\n"
+          "terminal, as sharp as on the desktop. It is not installed yet.\n\n"
+          "Install Termium %s now? It downloads about %d MB from GitHub, then Chromium from\n"
+          "Google; each is checked against its SHA-256 before it is used. It goes where\n"
+          "Termium's own installer puts it (%s, and ~/.local/bin/termium);\n"
+          "no shell profile is changed.\n" % (termium.VERSION, termium.SIZE.get(plat, 100), termium.homes()[0]))
+    try:
+        answer = input("Press Enter to install, or q and Enter to cancel: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if answer.startswith(("q", "n")):
+        return None
+    try:
+        t = termium.install(lambda s: print(s, flush=True))
+    except termium.Unavailable as e:
+        print("\nTermium was not installed: %s" % e)
+        wait_key()
+        return None
+    except OSError as e:
+        print("\nTermium was not installed: %s" % e)
+        wait_key()
+        return None
+    print("\nTermium %s is installed." % t.version, flush=True)
+    return t
+
+
+def open_browser(argv, data: str, cfg: dict) -> int:
+    if os.name == "nt":
+        print(NO_WINDOWS)
+        wait_key()
+        return 1
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("The browser needs a terminal: run it in a pane or a tab.", file=sys.stderr)
+        return 2
+    from browselib import driver, engine, launcher, places
+    t = termium.find() or ask_install()
+    if t is None:
+        return 1
+    project = os.environ.get("IMUX_PROJECT") or os.getcwd()
+    start = " ".join(argv[2:]).strip()
+    url = places.normalize(start, project, driver.search_of(cfg)) if start else ""
+    env = termium.environment(t, launcher.script(data, sys.executable, os.path.abspath(__file__)), data)
+    env["IMUX_BROWSE_PROJECT"] = project
+    env["IMUX_BROWSE_AGENT_PANE"] = os.environ.get("IMUX_PANE", "")
+    engine.keep_title()
+    characters = engine.client_sixel() is False  # in the engine, a terminal without sixel
+    os.execve(t.client, [t.client] + termium.args(url, characters=characters), env)
+    return 1  # not reached
+
+
 def agent(argv, data: str) -> int:
     """An agent's action for the browser beside it (D200), started there
     first when none runs."""
@@ -67,6 +129,13 @@ def agent(argv, data: str) -> int:
     folder = os.path.join(data, "ctl")
     d = control.choose(control.browsers(folder), caller, project)
     if d is None:
+        if os.name == "nt":
+            print(NO_WINDOWS, file=sys.stderr)
+            return 1
+        if termium.find() is None:
+            print("Browse's browser (Termium) is not installed yet: the person opens Browse once (prefix u, or its\n"
+                  "icon on the left panel) and installs it there; then try again.", file=sys.stderr)
+            return 1
         imux = os.environ.get("IMUX_BIN", "")
         if not imux or not caller:
             print("No browser is open. Open one in i-mux (prefix u, or Plugins… → Browse), then try again.", file=sys.stderr)
@@ -118,40 +187,39 @@ def show(data: str) -> int:
     return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
 
 
+def doctor(data: str) -> int:
+    t = termium.find()
+    print("Termium:", "%s in %s" % (t.version, t.root) if t else "not installed (opening Browse offers to install %s)" % termium.VERSION)
+    if t:
+        print("Chromium:", t.browser)
+    print("system:", termium.platform() or "no Termium build for it")
+    g = termium.glibc()
+    if g:
+        print("glibc: %d.%d%s" % (g + (" (Termium's newer libraries are set aside)" if g < (2, 36) else "",)))
+    print("data:", data)
+    print("terminal:", os.environ.get("TERM", "?"), os.environ.get("COLORTERM", ""))
+    print("agent pane:", os.environ.get("IMUX_PANE") or "(none)")
+    wait_key()
+    return 0
+
+
 def main(argv) -> int:
     cmd = argv[1] if len(argv) > 1 else "open"
+    if cmd == "mux":  # Termium's server starts this as its Chromium: nothing but the launcher
+        from browselib import launcher
+        return launcher.run(argv[2:])
     data = data_dir()
-    cfg = config(data)
     if cmd == "agent":
         return agent(argv, data)
     if cmd == "show":
         return show(data)
     if cmd == "doctor":
-        try:
-            print("browser:", chrome.find(str(cfg.get("chrome") or os.environ.get("IMUX_BROWSE_CHROME", ""))))
-        except chrome.NoBrowser as e:
-            print(e)
-            return 1
-        print("data:", data)
-        print("terminal:", os.environ.get("TERM", "?"), os.environ.get("COLORTERM", ""))
-        print("agent pane:", os.environ.get("IMUX_PANE") or "(none)")
-        wait_key()
-        return 0
+        return doctor(data)
     if cmd != "open":
-        print("usage: browse.py open [address] | agent <action> | doctor", file=sys.stderr)
+        print("usage: browse.py open [address] | show | agent <action> | doctor", file=sys.stderr)
         return 2
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        print("The browser needs a terminal: run it in a pane or a tab.", file=sys.stderr)
-        return 2
-    from browselib.app import App
-    project = os.environ.get("IMUX_PROJECT") or os.getcwd()
-    start = " ".join(argv[2:]).strip()
     try:
-        return App(cfg, data, project, start).run()
-    except chrome.NoBrowser as e:
-        print(e)
-        wait_key()
-        return 1
+        return open_browser(argv, data, config(data))
     except KeyboardInterrupt:
         return 130
     except Exception as e:  # said plainly, not as a traceback in the pane

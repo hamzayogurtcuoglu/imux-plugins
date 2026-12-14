@@ -1,17 +1,10 @@
-"""Chrome DevTools Protocol over a pipe or a WebSocket, standard library only.
+"""Chrome DevTools Protocol over a pipe, standard library only: no port is
+opened, so no other program on the computer can reach the browser and its
+logins (D204: Browse shares Termium's pipe, mux.py)."""
 
-On macOS and Linux Chrome is driven over a pipe (--remote-debugging-pipe):
-no port is opened, so no other program on the computer can reach the
-browser and its logins. On Windows, where a pipe cannot be handed to Chrome
-from Python, it listens on a random port of 127.0.0.1 only.
-"""
-
-import base64
 import json
 import os
 import queue
-import socket
-import struct
 import threading
 from typing import Any, Callable, Dict, Optional
 
@@ -58,102 +51,8 @@ class PipeTransport:
                 pass
 
 
-class WebSocketTransport:
-    """A minimal RFC 6455 client for ws://127.0.0.1 (text frames, no TLS)."""
-
-    def __init__(self, url: str, timeout: float = 10.0):
-        if not url.startswith("ws://"):
-            raise CDPError("only ws:// is supported")
-        hostport, _, path = url[5:].partition("/")
-        host, _, port = hostport.rpartition(":")
-        if host not in ("127.0.0.1", "localhost", "[::1]"):
-            raise CDPError("the browser must listen on this computer only")
-        self.sock = socket.create_connection((host.strip("[]"), int(port)), timeout=timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        req = ("GET /%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-               "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n") % (path, hostport, key)
-        self.sock.sendall(req.encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise CDPError("the browser closed the connection")
-            head += chunk
-        head, _, self.buf = head.partition(b"\r\n\r\n")
-        if b" 101 " not in head.split(b"\r\n", 1)[0]:
-            raise CDPError("the browser refused the connection: %s" % head.split(b"\r\n", 1)[0].decode(errors="replace"))
-        self.sock.settimeout(None)
-        self.wlock = threading.Lock()
-
-    def send(self, text: str) -> None:
-        payload = text.encode("utf-8")
-        head = bytearray([0x81])
-        n = len(payload)
-        if n < 126:
-            head.append(0x80 | n)
-        elif n < 1 << 16:
-            head.append(0x80 | 126)
-            head += struct.pack(">H", n)
-        else:
-            head.append(0x80 | 127)
-            head += struct.pack(">Q", n)
-        mask = os.urandom(4)
-        head += mask
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload)) if n < 4096 else _mask(payload, mask)
-        with self.wlock:
-            self.sock.sendall(bytes(head) + masked)
-
-    def _read(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            chunk = self.sock.recv(1 << 16)
-            if not chunk:
-                raise Closed("the browser closed the connection")
-            self.buf += chunk
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
-
-    def recv(self) -> str:
-        parts = []
-        while True:
-            b0, b1 = self._read(2)
-            op, n = b0 & 0x0F, b1 & 0x7F
-            if n == 126:
-                n = struct.unpack(">H", self._read(2))[0]
-            elif n == 127:
-                n = struct.unpack(">Q", self._read(8))[0]
-            mask = self._read(4) if b1 & 0x80 else None
-            data = self._read(n)
-            if mask:
-                data = _mask(data, mask)
-            if op == 8:
-                raise Closed("the browser closed the connection")
-            if op == 9:  # ping
-                with self.wlock:
-                    self.sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
-                continue
-            if op in (0, 1, 2):
-                parts.append(data)
-                if b0 & 0x80:
-                    return b"".join(parts).decode("utf-8", "replace")
-
-    def close(self) -> None:
-        # shutdown first: closing alone neither wakes a recv waiting in the
-        # reader's thread nor tells the browser, while that recv holds it.
-        for end in (lambda: self.sock.shutdown(socket.SHUT_RDWR), self.sock.close):
-            try:
-                end()
-            except OSError:
-                pass
-
-
 def _ignore(_msg: Dict[str, Any]) -> None:
     pass
-
-
-def _mask(data: bytes, mask: bytes) -> bytes:
-    n = len(data)
-    m = int.from_bytes((mask * (n // 4 + 1))[:n], "big")
-    return (int.from_bytes(data, "big") ^ m).to_bytes(n, "big")
 
 
 class Connection:
