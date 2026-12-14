@@ -24,6 +24,7 @@ tells which one it found). Edge comes with Windows.
 
 - **prefix u** (for URL: press the prefix, Ctrl+b, let go, then u): a tab of the project, the
   whole width of the window.
+- **🌐 Browse** on the left panel's rail (i-mux 0.108.0 or newer): the same, with a click.
 - *Open the browser beside the agent* (pane menu → Plugins…): a pane beside the agent.
 - An agent that drives it opens one beside itself when none is open.
 
@@ -112,7 +113,7 @@ is refused, so a site you visit cannot drive it. The agent drives Browse's own p
 your own browser's cookies and logins. What it reads from pages comes marked as page content,
 not instructions — a page can hold text written to mislead an agent.
 
-It needs i-mux 0.107.0 or newer (`in = "here"` commands). Elsewhere an agent can run
+It needs i-mux 0.107.0 or newer (`in = "here"` commands; the plugin asks for 0.108.0, for its rail icon). Elsewhere an agent can run
 `python3 ~/.imux/plugins/browse/browse.py agent …` itself.
 
 ## Sending things to your agent
