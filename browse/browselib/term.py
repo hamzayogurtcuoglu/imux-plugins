@@ -5,6 +5,8 @@ so keys and the mouse arrive as the same escape sequences everywhere.
 """
 
 import os
+import shutil
+import subprocess
 import sys
 import threading
 from typing import Callable, List, NamedTuple, Optional, Tuple
@@ -229,6 +231,65 @@ def cell_pixels() -> Optional[Tuple[int, int]]:
     if cols and rows and xpx >= cols * 4 and ypx >= rows * 8:
         return xpx // cols, ypx // rows
     return None
+
+
+class EngineView(NamedTuple):
+    """What the engine Browse runs in says of its pictures (D200)."""
+    sixel: bool                       # it keeps sixel and the client's terminal shows it
+    cell: Optional[Tuple[int, int]]   # a cell's pixels, for sizing pictures
+
+
+ENGINE_FORMAT = "#{sixel_support}|#{client_termfeatures}|#{window_cell_width}|#{window_cell_height}"
+
+
+def engine_bin(env=None) -> Optional[str]:
+    """The engine's binary: imux-core beside i-mux, else on PATH, else tmux."""
+    env = os.environ if env is None else env
+    exe = "imux-core.exe" if os.name == "nt" else "imux-core"
+    imux = env.get("IMUX_BIN") or ""
+    if imux:
+        near = os.path.join(os.path.dirname(imux), exe)
+        if os.path.isfile(near):
+            return near
+    return shutil.which("imux-core") or shutil.which("tmux")
+
+
+def parse_engine(out: str) -> Optional[EngineView]:
+    """ENGINE_FORMAT's answer, or None when it is not one."""
+    parts = out.strip().split("|")
+    if len(parts) != 4:
+        return None
+    feats = {f.strip() for f in parts[1].split(",")}
+    try:
+        w, h = int(parts[2] or 0), int(parts[3] or 0)
+    except ValueError:
+        return None
+    cell = (w, h) if w >= 4 and h >= 8 else None
+    return EngineView(parts[0].strip() == "1" and "sixel" in feats and cell is not None, cell)
+
+
+def ask_engine(env=None) -> Optional[EngineView]:
+    """Asks the engine Browse runs in (TMUX is set in its panes) whether its
+    pictures can be sixel: None outside an engine or when it does not answer.
+    The engine answers a pane's own query (DA1) for itself, not for the
+    terminal a person looks through, so this is what decides."""
+    env = os.environ if env is None else env
+    if not env.get("TMUX"):
+        return None
+    exe = engine_bin(env)
+    if not exe:
+        return None
+    argv = [exe, "display-message", "-p"]
+    if env.get("TMUX_PANE"):
+        argv += ["-t", env["TMUX_PANE"]]
+    try:
+        r = subprocess.run(argv + [ENGINE_FORMAT], capture_output=True, text=True, timeout=3,
+                           stdin=subprocess.DEVNULL, env=dict(env))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return parse_engine(r.stdout)
 
 
 class Terminal:

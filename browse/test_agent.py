@@ -15,8 +15,11 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Tests never ask the engine they may run in (the owner's): only fakes.
+os.environ.pop("TMUX", None)
+os.environ.pop("TMUX_PANE", None)
 
-from browselib import chrome, control, driver, places, render, sixel  # noqa: E402
+from browselib import chrome, control, driver, places, render, sixel, term  # noqa: E402
 from browselib.pictures import SENTINEL, Pictures, Want, resize  # noqa: E402
 from browselib.render import Grid  # noqa: E402
 from browselib.term import Parser, Reply  # noqa: E402
@@ -95,6 +98,52 @@ class ReplyTest(unittest.TestCase):
         self.assertEqual(evs[0], Reply("da", (62, 4, 22)))
         self.assertEqual(evs[1], Reply("cell", (20, 10)))
         self.assertEqual(evs[2].name, "a")
+
+
+class EngineTest(unittest.TestCase):
+    """Whether pictures are sixel is the engine's word (it answers a pane's
+    DA1 for itself), asked with a format; a fake engine stands in."""
+
+    def test_parse(self):
+        self.assertEqual(term.parse_engine("1|256,RGB,sixel,title|9|18\n"), term.EngineView(True, (9, 18)))
+        self.assertEqual(term.parse_engine("1|256,RGB|9|18"), term.EngineView(False, (9, 18)))   # no sixel in the terminal
+        self.assertEqual(term.parse_engine("0|sixel|9|18"), term.EngineView(False, (9, 18)))     # Windows' engine
+        self.assertEqual(term.parse_engine("1|sixel|0|0"), term.EngineView(False, None))         # no cell size
+        self.assertIsNone(term.parse_engine("usage: …"))
+        self.assertIsNone(term.parse_engine("1|sixel|x|y"))
+
+    def fake_engine(self, d, answer, code=0):
+        if os.name == "nt":
+            self.skipTest("a shell script engine")
+        exe = os.path.join(d, "imux-core")
+        log = os.path.join(d, "argv")
+        with open(exe, "w") as f:
+            f.write("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %s\nprintf '%%s\\n' '%s'\nexit %d\n" % (log, answer, code))
+        os.chmod(exe, 0o700)
+        return {"TMUX": "/tmp/x,1,0", "TMUX_PANE": "%7", "IMUX_BIN": os.path.join(d, "imux"), "PATH": ""}, log
+
+    def test_ask(self):
+        with tempfile.TemporaryDirectory() as d:
+            env, log = self.fake_engine(d, "1|sixel,RGB|10|20")
+            self.assertEqual(term.engine_bin(env), os.path.join(d, "imux-core"))
+            self.assertEqual(term.ask_engine(env), term.EngineView(True, (10, 20)))
+            with open(log) as f:
+                self.assertEqual(f.read().split("\n")[:4], ["display-message", "-p", "-t", "%7"])
+            self.assertIsNone(term.ask_engine({k: v for k, v in env.items() if k != "TMUX"}))  # not in an engine
+        with tempfile.TemporaryDirectory() as d:
+            env, _ = self.fake_engine(d, "no server", 1)
+            self.assertIsNone(term.ask_engine(env))
+
+    def test_engine_decides(self):
+        p = Pictures()
+        p.sixel_ok, p.cell_px, p.sixel_cache, p.dirty, p.in_engine = False, None, {"k": 1}, False, False
+        p._engine_said(term.EngineView(True, (9, 18)))
+        self.assertTrue(p.sixel_ok and p.in_engine and p.dirty)
+        self.assertEqual((p.cell_px, p.sixel_cache), ((9, 18), {}))
+        p.pic_reply(Reply("da", (62, 22)))  # the engine's own DA1 says nothing of the terminal
+        self.assertTrue(p.sixel_ok)
+        p._engine_said(term.EngineView(False, (9, 18)))  # a terminal without sixel attached
+        self.assertFalse(p.sixel_ok)
 
 
 class PicturesTest(unittest.TestCase):

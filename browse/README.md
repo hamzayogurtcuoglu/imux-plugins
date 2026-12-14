@@ -3,7 +3,8 @@
 A real browser in i-mux, for you and your agents. Chrome (or Chromium, Edge, Brave) runs
 headless and lays out the page; the terminal shows its **text as text** — sharp, selectable, in
 the page's colours — and its **pictures as pictures** in a terminal that shows sixel (Windows
-Terminal, WezTerm, foot, iTerm2), else as boxes that say what they show. Tabs, an address bar
+Terminal, WezTerm, foot, iTerm2; i-mux 0.109.0 or newer on macOS and Linux, WSL included), else
+as half-block pixels. Tabs, an address bar
 with suggestions, find, zoom, a console, the mouse: a browser you can use, not a preview.
 
 And **your agent can drive it**: open pages, read them, click, fill in forms, press keys, take
@@ -58,7 +59,11 @@ grid to it, so its lines follow each other row after row instead of every other 
 get a little squeezed for it. To keep the pictures' proportions instead, set `"fit": false`.
 
 **Pictures.** In a terminal that shows sixel, through an i-mux whose engine keeps sixel
-images, a page's pictures are drawn as pictures. Elsewhere they are half-block pixels (two per
+images (0.109.0 or newer; not on native Windows, whose console drops sixel), a page's pictures
+are drawn as pictures. Browse asks the engine, not the terminal: the engine answers a program's
+questions for itself, and knows the terminal you look through (`#{sixel_support}`,
+`#{client_termfeatures}`, the cell's size); it asks again now and then, so attaching from
+another terminal changes it. Elsewhere they are half-block pixels (two per
 cell: coarse, but a logo or a photo is still recognisable), and Alt+P turns the big ones into
 boxes of their colour that say what they show (their description, or their file's name). Set
 `"pictures"` to keep a choice.
@@ -174,7 +179,8 @@ servers with hot reload do not need it).
 
 ## Limits
 
-- Without sixel, pictures are boxes or half blocks (two pixels per cell), not pictures.
+- Without sixel (native Windows, a terminal without it), pictures are half blocks (two pixels
+  per cell) or boxes, not pictures.
 - Videos play, but without sound, and as pictures only where sixel is.
 - Text drawn on a canvas, or inside a web component's shadow root styled its own way, shows as
   pixels (Ctrl+K → *Text as pixels* draws everything as painted).

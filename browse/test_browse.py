@@ -21,6 +21,9 @@ import unittest
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Tests never ask the engine they may run in (the owner's): only fakes.
+os.environ.pop("TMUX", None)
+os.environ.pop("TMUX_PANE", None)
 
 from browselib import agent, cdp, chrome, pagejs, places, png, render  # noqa: E402
 from browselib.editor import LineEdit  # noqa: E402

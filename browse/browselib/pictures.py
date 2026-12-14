@@ -8,6 +8,7 @@ an image are drawn plain and kept, and the image is sent again whenever a
 cell under it was written, its picture changed or it moved."""
 
 import base64
+import os
 import queue
 import threading
 import time
@@ -20,6 +21,7 @@ MODES = ("auto", "boxes", "pixels", "sixel")
 MAX_IMAGES = 8
 DEFAULT_CELL_PX = (10, 20)
 REFRESH = 2.0  # seconds between two captures of a picture that changes
+ENGINE_EVERY = 5.0  # seconds between two questions to the engine (another terminal may attach)
 SENTINEL = ("\x00", None, None, 0)
 
 
@@ -60,13 +62,38 @@ class Pictures:
         self.sixel_jobs: "queue.Queue" = queue.Queue()
         self.sixel_pending: set = set()
         self.frame_n = 0
+        self.in_engine = False  # the engine answered: its word decides, not DA1
         threading.Thread(target=self._pic_worker, name="pictures", daemon=True).start()
+        threading.Thread(target=self._engine_watch, name="engine", daemon=True).start()
+
+    def _engine_watch(self) -> None:
+        """Asks the engine now and then whether the terminal a person looks
+        through shows sixel (the engine answers a pane's DA1 for itself)."""
+        while not getattr(self, "quit", False):
+            v = term.ask_engine()
+            if v is not None:
+                self.post("call", self._engine_said, v)
+            elif not self.in_engine and "TMUX" not in os.environ:
+                return  # not in an engine: DA1 is the terminal's own answer
+            time.sleep(ENGINE_EVERY)
+
+    def _engine_said(self, v) -> None:
+        self.in_engine = True
+        if v.cell and v.cell != self.cell_px:
+            self.cell_px = v.cell
+            self.sixel_cache.clear()
+            self.dirty = True
+        if v.sixel != self.sixel_ok:
+            self.sixel_ok = v.sixel
+            self.dirty = True
 
     def pic_ask(self) -> None:
         """Asks the terminal whether it shows sixel and how big a cell is."""
         self.term.write("\x1b[c\x1b[16t")
 
     def pic_reply(self, r) -> None:
+        if self.in_engine or os.environ.get("TMUX"):
+            return  # the engine's own answer, not the terminal's: ask_engine decides
         if r.kind == "da":
             ok = 4 in r.values
             if ok != self.sixel_ok:
