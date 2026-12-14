@@ -48,7 +48,7 @@ class Termium:
         self.client = os.path.join(root, "bin", "termium")
         self.server = os.path.join(root, "server", "dist", "src", "server.js")
         self.node = os.path.join(root, "runtime", "bin", "node")
-        self.browser = os.path.join(root, str(manifest.get("browser") or ""))
+        self.browser = os.path.join(root, *_parts(str(manifest.get("browser") or "")))  # bundle.json's "a/b"
         self.lib = os.path.join(root, "lib")
         self.fonts = os.path.join(root, "fonts.conf")
 
