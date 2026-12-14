@@ -137,10 +137,13 @@ class WebSocketTransport:
                     return b"".join(parts).decode("utf-8", "replace")
 
     def close(self) -> None:
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        # shutdown first: closing alone neither wakes a recv waiting in the
+        # reader's thread nor tells the browser, while that recv holds it.
+        for end in (lambda: self.sock.shutdown(socket.SHUT_RDWR), self.sock.close):
+            try:
+                end()
+            except OSError:
+                pass
 
 
 def _ignore(_msg: Dict[str, Any]) -> None:

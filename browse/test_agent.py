@@ -540,7 +540,7 @@ class DriveTest(unittest.TestCase):
                 b = control.choose(control.browsers(os.path.join(d, "ctl")), "", "")
                 run = lambda *a: control.send(b, a[0], list(a[1:]), "", 60)
                 deadline = time.time() + 20
-                status, text = run("wait", "Sign up")
+                status, text = run("wait", "Sign up", "--timeout", "45")  # a CI machine starts Chrome slowly
                 self.assertEqual(status, 200, text)
                 status, text = run("snapshot")
                 self.assertIn('[1] textbox "Name"', text)
@@ -562,7 +562,7 @@ class DriveTest(unittest.TestCase):
                 self.assertEqual(run("nope")[0], 422)
                 app.drive_on = False
                 self.assertEqual(run("snapshot")[0], 422)
-                self.assertLess(time.time(), deadline + 60)
+                self.assertLess(time.time(), deadline + 90)
                 # What the bar covers is not drawn.
                 snap = app.on_main(lambda: app.active.snap)
                 texts = [r[4] for r in snap.get("runs", [])]

@@ -278,6 +278,15 @@ class FakeWS(threading.Thread):
 
     def run(self):
         c, _ = self.srv.accept()
+        try:
+            self.serve(c)
+        except OSError:
+            pass  # the client went (Windows says so with an error)
+        finally:
+            c.close()
+            self.srv.close()
+
+    def serve(self, c):
         f = c.makefile("rb")
         head = b""
         while not head.endswith(b"\r\n\r\n"):
@@ -288,7 +297,10 @@ class FakeWS(threading.Thread):
                   b"Sec-WebSocket-Accept: " + acc + b"\r\n\r\n")
         c.sendall(b"\x89\x00")  # a ping first
         while True:
-            b0, b1 = f.read(2)
+            hdr = f.read(2)
+            if len(hdr) < 2:
+                return  # the client closed the connection
+            b0, b1 = hdr
             n = b1 & 0x7F
             if n == 126:
                 n = struct.unpack(">H", f.read(2))[0]
@@ -299,7 +311,7 @@ class FakeWS(threading.Thread):
             if b0 & 0x0F == 0xA:
                 continue  # our pong
             if b0 & 0x0F == 8:
-                break
+                return
             msg = json.loads(data)
             out = json.dumps({"id": msg["id"], "result": {"echo": msg["params"].get("x", "")}}).encode()
             ev = json.dumps({"method": "Test.event", "params": {"n": len(out)}}).encode()
@@ -308,7 +320,6 @@ class FakeWS(threading.Thread):
                                         (bytes([126]) + struct.pack(">H", len(body)) if len(body) < 65536 else
                                          bytes([127]) + struct.pack(">Q", len(body))))
                 c.sendall(head + body)
-        c.close()
 
 
 class CDPTest(unittest.TestCase):
@@ -326,6 +337,8 @@ class CDPTest(unittest.TestCase):
         self.assertEqual(got.get(timeout=5)["result"], {"echo": "cb"})
         self.assertEqual(events.get(timeout=5), "Test.event")
         c.close()
+        srv.join(5)  # its thread ends here, not as Python shuts down (Windows: a fatal error)
+        self.assertFalse(srv.is_alive())
 
     def test_refuses_other_hosts(self):
         with self.assertRaises(cdp.CDPError):
