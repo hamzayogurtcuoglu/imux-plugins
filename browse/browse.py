@@ -108,8 +108,9 @@ def open_browser(argv, data: str, cfg: dict) -> int:
     env["IMUX_BROWSE_PROJECT"] = project
     env["IMUX_BROWSE_AGENT_PANE"] = os.environ.get("IMUX_PANE", "")
     engine.keep_title()
-    characters = engine.client_sixel() is False  # in the engine, a terminal without sixel
-    os.execve(t.client, [t.client] + termium.args(url, characters=characters), env)
+    # In the engine: sixel when the terminal shows it, else characters; elsewhere Termium asks.
+    renderer = {True: "sixel", False: "tcell"}.get(engine.client_sixel(), "")
+    os.execve(t.client, [t.client] + termium.args(url, renderer=renderer), env)
     return 1  # not reached
 
 

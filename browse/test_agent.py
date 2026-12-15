@@ -558,8 +558,9 @@ class TermiumTest(unittest.TestCase):
         self.assertEqual(termium.args(env={"HOME": home}), ["--splash", "NONE", "--homepage", "about:termium"])
         self.assertEqual(termium.args("https://example.com/", {"HOME": home})[-1], "https://example.com/")
         self.assertEqual(termium.args(env={"HOME": home, "TERMIUM_HOMEPAGE": "https://mine.example"}), ["--splash", "NONE"])
-        self.assertEqual(termium.args("https://example.com/", {"HOME": home}, characters=True),
-                         ["--splash", "NONE", "--homepage", "about:termium", "--renderer", "tcell", "https://example.com/"])
+        for renderer in ("tcell", "sixel"):
+            self.assertEqual(termium.args("https://example.com/", {"HOME": home}, renderer=renderer),
+                             ["--splash", "NONE", "--homepage", "about:termium", "--renderer", renderer, "https://example.com/"])
         settings = os.path.join(self.dir, "config", "termium")
         os.makedirs(settings)
         with open(os.path.join(settings, "settings.json"), "w") as f:

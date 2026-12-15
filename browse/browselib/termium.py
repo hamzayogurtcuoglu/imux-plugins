@@ -326,11 +326,12 @@ def chosen_home(env=None) -> bool:
     return isinstance(saved, dict) and any(k.lower() == "homepage" and v for k, v in saved.items())
 
 
-def args(url: str = "", env=None, characters: bool = False) -> List[str]:
+def args(url: str = "", env=None, renderer: str = "") -> List[str]:
     """Termium's arguments: no splash, and its own page on this computer as
-    the home page (not termium.dev) unless the person chose one. With
-    characters, it draws the page with coloured characters (its tcell
-    renderer), for a terminal that shows no sixel."""
+    the home page (not termium.dev) unless the person chose one. renderer,
+    when known: "sixel" (Termium then skips its second of asking the
+    terminal), or "tcell", the page in coloured characters for a terminal
+    that shows no sixel."""
     home = [] if chosen_home(env) else ["--homepage", HOME_PAGE]
-    draw = ["--renderer", "tcell"] if characters else []
+    draw = ["--renderer", renderer] if renderer else []
     return ["--splash", "NONE"] + home + draw + ([url] if url else [])

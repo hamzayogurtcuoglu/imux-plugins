@@ -1,7 +1,7 @@
 # imux-browse: a real browser in the terminal (Termium draws it), that you and your agents use.
 id = "browse"
 name = "Browse"
-version = "0.4.0"
+version = "0.4.1"
 description = "A real browser in i-mux: Termium draws each page as one sharp picture, Chromium as on the desktop; your agent can drive it."
 min_imux = "0.108.0"
 requires = ["python3"]

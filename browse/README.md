@@ -69,7 +69,8 @@ terminal's paste.
 
 In i-mux, Termium sends the page as sixel, which i-mux's engine (0.109.0 or newer) passes to a
 terminal that shows it: Windows Terminal, WezTerm, foot, iTerm2, mlterm, xterm in VT340 mode.
-Sixel has Termium's 216 colours; text and edges stay sharp. In a terminal without sixel
+Sixel has Termium's 216 colours; text and edges stay sharp. Browse tells Termium what the
+terminal shows, as i-mux knows it, so Termium does not spend a second asking. In a terminal without sixel
 (Terminal.app, kitty, Ghostty, Alacritty) Browse has Termium draw the page with coloured
 characters instead; Termium's true-colour pictures there need it run outside i-mux (`termium`),
 since the engine passes no Kitty graphics. Browse keeps the pane's title for i-mux: Termium asks
